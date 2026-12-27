@@ -1,0 +1,268 @@
+package com.tanakosam.downloader.data.download
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Log
+import com.tanakosam.downloader.TanaKosamApp
+import com.tanakosam.downloader.data.engine.DownloadProgress
+import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.io.File
+import java.util.UUID
+
+object DownloadManager {
+    private const val TAG = "DownloadManager"
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
+    val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
+
+    // simple concurrency limit (settings later)
+    private val semaphore = Semaphore(2)
+
+    fun enqueue(
+        context: Context,
+        url: String,
+        title: String,
+        thumbnail: String?,
+        formatId: String?,
+        formatLabel: String,
+        isAudioOnly: Boolean,
+        audioFormat: String? = null
+    ): DownloadTask {
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString(),
+            url = url,
+            title = title,
+            thumbnail = thumbnail,
+            formatId = formatId,
+            formatLabel = formatLabel,
+            isAudioOnly = isAudioOnly,
+            audioFormat = audioFormat
+        )
+        _tasks.update { listOf(task) + it }
+        scope.launch { runTask(context.applicationContext, task.id) }
+        return task
+    }
+
+    fun cancel(taskId: String) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED) {
+            TanaKosamApp.instance.engine.cancel(taskId)
+            update(taskId) { it.copy(status = DownloadStatus.CANCELED, error = "Canceled") }
+        }
+    }
+
+    fun retry(context: Context, taskId: String) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        if (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELED) {
+            update(taskId) { it.copy(status = DownloadStatus.QUEUED, progress = 0f, error = null, speed = "", eta = "") }
+            scope.launch { runTask(context.applicationContext, taskId) }
+        }
+    }
+
+    private suspend fun runTask(context: Context, taskId: String) {
+        semaphore.withPermit {
+            val current = _tasks.value.find { it.id == taskId } ?: return@withPermit
+            if (current.status == DownloadStatus.CANCELED) return@withPermit
+            update(taskId) { it.copy(status = DownloadStatus.RUNNING, error = null) }
+
+            val engine = TanaKosamApp.instance.engine
+            val safeTitle = sanitizeFileName(current.title).ifBlank { "video_${System.currentTimeMillis()}" }
+            val outDir = getOutputDir(context, current.isAudioOnly)
+            if (!outDir.exists()) outDir.mkdirs()
+            val outTemplate = File(outDir, "${safeTitle}_%(id)s.%(ext)s").absolutePath
+
+            val request = YoutubeDLRequest(current.url)
+            buildFormatOptions(request, current)
+            request.addOption("-o", outTemplate)
+            request.addOption("--no-playlist")
+            request.addOption("--continue")
+            request.addOption("--no-mtime")
+            request.addOption("--embed-thumbnail")
+            request.addOption("--embed-metadata")
+            request.addOption("--print", "after_move:filepath")
+
+            val result = engine.download(request, taskId) { p -> onProgress(taskId, p) }
+            result.fold(
+                onSuccess = { output ->
+                    val finalPath = extractPath(output) ?: findLatestFile(outDir, safeTitle)
+                    val publicPath = finalPath?.let { moveToPublicIfNeeded(context, it, current.isAudioOnly) } ?: finalPath
+                    update(taskId) {
+                        it.copy(
+                            status = DownloadStatus.COMPLETED,
+                            progress = 100f,
+                            outputPath = publicPath,
+                            error = null
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
+                    if (!canceled) {
+                        update(taskId) {
+                            it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private fun buildFormatOptions(request: YoutubeDLRequest, task: DownloadTask) {
+        if (task.isAudioOnly) {
+            val fmt = when (task.audioFormat?.lowercase()) {
+                "mp3" -> "mp3"
+                "m4a" -> "m4a"
+                "wav" -> "wav"
+                else -> "mp3"
+            }
+            request.addOption("-f", "bestaudio/best")
+            request.addOption("-x")
+            request.addOption("--audio-format", fmt)
+        } else {
+            val f = task.formatId
+            if (f.isNullOrBlank() || f == "best") {
+                request.addOption("-f", "bestvideo*+bestaudio/best")
+            } else {
+                // try selected format; if it's video-only, pair with best audio
+                request.addOption("-f", "${f}+bestaudio/${f}/best")
+            }
+            request.addOption("--merge-output-format", "mp4")
+        }
+    }
+
+    private fun onProgress(taskId: String, p: DownloadProgress) {
+        update(taskId) {
+            it.copy(
+                status = if (it.status == DownloadStatus.CANCELED) it.status else DownloadStatus.RUNNING,
+                progress = p.percent.coerceIn(0f, 100f),
+                speed = p.speed,
+                eta = p.eta,
+                downloadedText = p.line.take(120)
+            )
+        }
+    }
+
+    private fun update(taskId: String, block: (DownloadTask) -> DownloadTask) {
+        _tasks.update { list -> list.map { if (it.id == taskId) block(it) else it } }
+    }
+
+    private fun getOutputDir(context: Context, audio: Boolean): File {
+        // Temp/work dir in app-specific external storage; final copy goes to MediaStore.
+        val base = context.getExternalFilesDir(if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES)
+            ?: context.filesDir
+        return File(base, "TanaKosam")
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").replace(Regex("\\s+"), " ").trim().take(80)
+    }
+
+    private fun extractPath(output: String): String? {
+        return output.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("/") && File(it).exists() }
+    }
+
+    private fun findLatestFile(dir: File, prefix: String): String? {
+        return dir.listFiles()?.filter { it.isFile && it.name.startsWith(prefix) }
+            ?.maxByOrNull { it.lastModified() }?.absolutePath
+    }
+
+    private fun moveToPublicIfNeeded(context: Context, sourcePath: String, audioOnly: Boolean): String {
+        val src = File(sourcePath)
+        if (!src.exists()) return sourcePath
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val collection = if (audioOnly) {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+                val mime = guessMime(src.name, audioOnly)
+                val relDir = if (audioOnly) Environment.DIRECTORY_MUSIC + "/TanaKosam" else Environment.DIRECTORY_MOVIES + "/TanaKosam"
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, src.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(collection, values) ?: return sourcePath
+                resolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { input -> input.copyTo(out) }
+                } ?: return sourcePath
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                runCatching { src.delete() }
+                uri.toString()
+            } else {
+                val publicBase = Environment.getExternalStoragePublicDirectory(
+                    if (audioOnly) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                )
+                val destDir = File(publicBase, "TanaKosam")
+                if (!destDir.exists()) destDir.mkdirs()
+                val dest = uniqueFile(destDir, src.name)
+                src.copyTo(dest, overwrite = false)
+                runCatching { src.delete() }
+                dest.absolutePath
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaStore move failed, keeping app path", e)
+            sourcePath
+        }
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val base = candidate.nameWithoutExtension
+        val ext = candidate.extension
+        var i = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "${base}($i).${if (ext.isNotBlank()) ext else "bin"}")
+            i++
+        }
+        return candidate
+    }
+
+    private fun guessMime(name: String, audioOnly: Boolean): String {
+        val lower = name.lowercase()
+        return when {
+            lower.endsWith(".mp3") -> "audio/mpeg"
+            lower.endsWith(".m4a") -> "audio/mp4"
+            lower.endsWith(".wav") -> "audio/wav"
+            lower.endsWith(".mp4") -> "video/mp4"
+            lower.endsWith(".webm") -> "video/webm"
+            lower.endsWith(".mkv") -> "video/x-matroska"
+            audioOnly -> "audio/mpeg"
+            else -> "video/mp4"
+        }
+    }
+
+    private fun friendlyError(e: Throwable): String {
+        val msg = e.message.orEmpty()
+        return when {
+            msg.contains("No space left", ignoreCase = true) -> "Not enough storage space."
+            msg.contains("Permission denied", ignoreCase = true) -> "Storage permission denied."
+            msg.contains("Unsupported URL", ignoreCase = true) -> "This website or link is not supported."
+            msg.contains("Private video", ignoreCase = true) -> "This video is private."
+            msg.contains("Video unavailable", ignoreCase = true) -> "This video is unavailable."
+            msg.contains("Sign in", ignoreCase = true) -> "This video requires sign-in."
+            msg.contains("HTTP Error 403", ignoreCase = true) -> "Access denied (403)."
+            msg.contains("Unable to download webpage", ignoreCase = true) -> "Network error. Check your connection."
+            else -> msg.ifBlank { "Download failed." }
+        }
+    }
+}

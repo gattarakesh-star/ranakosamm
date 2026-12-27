@@ -91,6 +91,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+    implementation("io.coil-kt:coil-compose:2.4.0")
 
     // Embedded yt-dlp + Python runtime + FFmpeg (standalone, no external installs)
     implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")

@@ -2,9 +2,12 @@ package com.tanakosam.downloader.data.engine
 
 import android.content.Context
 import android.util.Log
+import com.tanakosam.downloader.domain.model.FormatOption
+import com.tanakosam.downloader.domain.model.VideoMeta
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -39,17 +42,135 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         }
     }
 
-    override suspend fun getVideoInfo(url: String): Result<VideoInfo> = withContext(Dispatchers.IO) {
+    override suspend fun getVideoMeta(url: String): Result<VideoMeta> = withContext(Dispatchers.IO) {
         runCatching {
-            check(initialized) { "Download engine is not initialized yet" }
+            if (!initialized) {
+                val init = initialize()
+                init.getOrThrow()
+            }
             val request = YoutubeDLRequest(url)
             request.addOption("--dump-single-json")
             request.addOption("--no-playlist")
+            request.addOption("--no-warnings")
             request.addOption("--skip-download")
-            YoutubeDL.getInstance().getInfo(request)
+            val info = YoutubeDL.getInstance().getInfo(request)
+            mapToMeta(url, info)
         }.onFailure {
-            Log.e(TAG, "getVideoInfo failed for $url", it)
+            Log.e(TAG, "getVideoMeta failed for $url", it)
         }
+    }
+
+    override suspend fun download(
+        request: YoutubeDLRequest,
+        processId: String,
+        onProgress: (DownloadProgress) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!initialized) {
+                initialize().getOrThrow()
+            }
+            val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                onProgress(
+                    DownloadProgress(
+                        percent = progress,
+                        eta = if (etaInSeconds > 0) formatEta(etaInSeconds) else "",
+                        line = line ?: "",
+                        speed = extractSpeed(line ?: "")
+                    )
+                )
+            }
+            val out = response.out.ifBlank { "Download completed" }
+            Log.i(TAG, "Download done: $out")
+            out
+        }.onFailure {
+            Log.e(TAG, "Download failed", it)
+        }
+    }
+
+    override fun cancel(processId: String): Boolean {
+        return runCatching {
+            YoutubeDL.getInstance().destroyProcessById(processId)
+            true
+        }.getOrElse { false }
+    }
+
+    private fun mapToMeta(url: String, info: VideoInfo): VideoMeta {
+        val formats = (info.formats ?: emptyList()).mapNotNull { f -> mapFormat(f) }
+            .distinctBy { it.formatId }
+            .sortedWith(
+                compareByDescending<FormatOption> { if (it.isAudioOnly) 0 else 1 }
+                    .thenByDescending { it.height ?: 0 }
+                    .thenByDescending { it.fileSizeBytes ?: 0L }
+            )
+        return VideoMeta(
+            url = url,
+            id = info.id,
+            title = info.title?.takeIf { it.isNotBlank() } ?: "Untitled",
+            thumbnail = info.thumbnail,
+            uploader = info.uploader,
+            durationSeconds = info.duration?.toLong(),
+            formats = formats
+        )
+    }
+
+    private fun mapFormat(f: VideoFormat): FormatOption? {
+        val formatId = f.formatId ?: return null
+        val acodec = f.acodec?.takeIf { it != "none" }
+        val vcodec = f.vcodec?.takeIf { it != "none" }
+        val isAudioOnly = vcodec == null && acodec != null
+        val isVideoOnly = vcodec != null && acodec == null
+        val height = f.height
+        val ext = f.ext
+        val size = f.fileSize ?: f.fileSizeApproximate
+        val label = buildLabel(height, ext, isAudioOnly, isVideoOnly, f.formatNote, acodec, vcodec)
+        return FormatOption(
+            formatId = formatId,
+            label = label,
+            ext = ext,
+            height = height,
+            vcodec = vcodec,
+            acodec = acodec,
+            fileSizeBytes = size?.toLong(),
+            isAudioOnly = isAudioOnly,
+            isVideoOnly = isVideoOnly
+        )
+    }
+
+    private fun buildLabel(
+        height: Int?,
+        ext: String?,
+        isAudioOnly: Boolean,
+        isVideoOnly: Boolean,
+        note: String?,
+        acodec: String?,
+        vcodec: String?
+    ): String {
+        val quality = when {
+            isAudioOnly -> "Audio only"
+            height != null -> "${height}p"
+            !note.isNullOrBlank() -> note
+            else -> "Unknown quality"
+        }
+        val parts = mutableListOf(quality)
+        if (!ext.isNullOrBlank()) parts += ext.uppercase()
+        when {
+            isAudioOnly && !acodec.isNullOrBlank() -> parts += acodec
+            isVideoOnly -> parts += "video only"
+            !vcodec.isNullOrBlank() && !acodec.isNullOrBlank() -> parts += "video+audio"
+        }
+        return parts.joinToString(" • ")
+    }
+
+    private fun formatEta(seconds: Long): String {
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+    }
+
+    private fun extractSpeed(line: String): String {
+        val m = Regex("(\\d+\\.?\\d*\\s*[KMG]i?B/s)").find(line)
+        return m?.groupValues?.getOrNull(1).orEmpty()
     }
 
     companion object {

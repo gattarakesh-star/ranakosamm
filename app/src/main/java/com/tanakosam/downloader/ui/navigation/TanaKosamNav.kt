@@ -7,9 +7,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.tanakosam.downloader.ui.home.HomeScreen
+import com.tanakosam.downloader.ui.details.DetailsScreen
 import com.tanakosam.downloader.ui.screens.DownloadsScreen
 import com.tanakosam.downloader.ui.screens.HistoryScreen
-import com.tanakosam.downloader.ui.screens.PlaceholderDetailsScreen
 import com.tanakosam.downloader.ui.screens.SettingsScreen
 
 object Routes {
@@ -38,8 +38,8 @@ fun TanaKosamNav() {
             route = Routes.DETAILS,
             arguments = listOf(navArgument("url") { type = NavType.StringType; defaultValue = "" })
         ) { backStack ->
-            val url = backStack.arguments?.getString("url").orEmpty()
-            PlaceholderDetailsScreen(
+            val url = android.net.Uri.decode(backStack.arguments?.getString("url").orEmpty())
+            DetailsScreen(
                 url = url,
                 onBack = { navController.popBackStack() },
                 onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) }

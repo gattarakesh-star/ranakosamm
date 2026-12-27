@@ -1,0 +1,22 @@
+package com.tanakosam.downloader.data.download
+
+enum class DownloadStatus { QUEUED, RUNNING, PAUSED, COMPLETED, FAILED, CANCELED }
+
+data class DownloadTask(
+    val id: String,
+    val url: String,
+    val title: String,
+    val thumbnail: String?,
+    val formatId: String?,
+    val formatLabel: String,
+    val isAudioOnly: Boolean,
+    val audioFormat: String? = null, // mp3/m4a/wav or null
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val progress: Float = 0f,
+    val speed: String = "",
+    val eta: String = "",
+    val downloadedText: String = "",
+    val outputPath: String? = null,
+    val error: String? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
