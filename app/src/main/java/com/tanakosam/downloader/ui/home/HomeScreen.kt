@@ -1,5 +1,6 @@
 package com.tanakosam.downloader.ui.home
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -154,6 +155,7 @@ fun HomeScreen(
                 colors = CardDefaults.cardColors(
                     containerColor = colors.surface
                 ),
+                border = BorderStroke(1.dp, colors.outlineVariant),
                 elevation = CardDefaults.cardElevation(
                     defaultElevation = 3.dp
                 )
@@ -229,7 +231,12 @@ fun HomeScreen(
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(13.dp)
+                        contentPadding = PaddingValues(13.dp),
+                        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.55f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.primary.copy(alpha = 0.07f),
+                            contentColor = colors.primary
+                        )
                     ) {
                         Icon(
                             Icons.Default.ContentPaste,
@@ -327,8 +334,9 @@ fun HomeScreen(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(
-                    containerColor = colors.primaryContainer.copy(alpha = 0.55f)
-                )
+                    containerColor = colors.surface
+                ),
+                border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.32f))
             ) {
                 Row(
                     modifier = Modifier.padding(18.dp),

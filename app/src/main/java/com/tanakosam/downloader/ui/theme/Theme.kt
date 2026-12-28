@@ -21,14 +21,16 @@ private val DarkColorScheme = darkColorScheme(
     secondary = Color(0xFFC9BFF5),
     onSecondary = Color(0xFF2F2650),
 
-    background = Slate900,
-    onBackground = DarkTextPrimary,
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFF5F6FA),
 
-    surface = Slate800,
-    onSurface = DarkTextPrimary,
+    surface = Color(0xFF111216),
+    onSurface = Color(0xFFF5F6FA),
 
-    surfaceVariant = DarkSurfaceVariant,
-    onSurfaceVariant = DarkTextSecondary,
+    surfaceVariant = Color(0xFF191A20),
+    onSurfaceVariant = Color(0xFFA0A6B4),
+
+    surfaceTint = Color(0xFF111216),
 
     error = Red500,
     onError = Color.White,
@@ -36,8 +38,8 @@ private val DarkColorScheme = darkColorScheme(
     errorContainer = Color(0xFF7F1D1D),
     onErrorContainer = Color(0xFFFEE2E2),
 
-    outline = DarkOutline,
-    outlineVariant = Color(0xFF475569),
+    outline = Color(0xFF4A4D5C),
+    outlineVariant = Color(0xFF282A33),
 
     inverseSurface = Color(0xFFE2E8F0),
     inverseOnSurface = Slate900,
