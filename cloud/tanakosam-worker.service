@@ -15,6 +15,7 @@ Environment=GH_WORKFLOW=cloud-download.yml
 Environment=GH_REF=main
 Environment=GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem
 Environment=GH_MAX_FILE_BYTES=8589934592
+#Environment=GH_ONLY=1
 Environment=LOCAL_CONCURRENCY=2
 Environment=REMOTE_DIR=gdrive:TanaKosam
 Environment=WORKER_WORK_DIR=/var/tmp/tanakosam_worker

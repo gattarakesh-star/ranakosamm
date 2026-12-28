@@ -60,6 +60,33 @@ Create a fine-grained personal access token limited to the `ranakosamm` reposito
 > made private, the free minutes/billing limits apply. Each job installs ffmpeg/rclone/yt-dlp,
 > which takes about 30–60 seconds on top of the download/upload time.
 
+### 3a. GitHub-only mode (no Oracle VM needed)
+
+If you don't have an Oracle VM yet, the same `worker.py` can run on any machine that is
+reachable by the app (for testing: Termux on the phone itself, or any free Python host).
+Set `GH_ONLY=1` so that every job (including large files and unknown sizes) is sent to
+GitHub Actions instead of the local Oracle queue:
+
+```bash
+export WORKER_API_KEY='change-me-to-a-long-random-string'
+export HOST=127.0.0.1          # phone-only; use 0.0.0.0 on a server
+export PORT=8080
+export GH_ONLY=1
+export GITHUB_TOKEN='github_pat_...'
+export GITHUB_REPO='gattarakesh-star/ranakosamm'
+export GH_ENCRYPT_PUBLIC_KEY="$HOME/tanakosam-cloud-keys/cloud_public.pem"
+export WORKER_WORK_DIR="$PREFIX/tmp/tanakosam_worker"
+python3 cloud/worker.py
+```
+
+Then in the app: **Settings → Cloud upload → Worker URL** = `http://127.0.0.1:8080`,
+**Invite key** = the `WORKER_API_KEY` value.
+
+Limits in GitHub-only mode: the standard GitHub-hosted runner has about 14 GB of free disk
+and a 6 hour job limit (workflow timeout 350 minutes). Files that need more temporary space
+than that (roughly >10–12 GB, especially merged video+audio) will fail with a disk error
+until an Oracle VM (or another host with a large disk) is added for big files.
+
 ### 3. Oracle VM (Always Free ARM, Ubuntu 22.04/24.04)
 
 Open port 8080 (or put Caddy/Nginx with HTTPS in front; if you use HTTPS, set the app's
@@ -98,6 +125,7 @@ Environment=GH_WORKFLOW=cloud-download.yml
 Environment=GH_REF=main
 Environment=GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem
 Environment=GH_MAX_FILE_BYTES=8589934592
+#Environment=GH_ONLY=1
 Environment=LOCAL_CONCURRENCY=2
 Environment=REMOTE_DIR=gdrive:TanaKosam
 Environment=WORKER_WORK_DIR=/var/tmp/tanakosam_worker
@@ -175,7 +203,9 @@ Response: `{"job_id": "ab12...", "route": "github" | "oracle"}`.
 
 ## Routing and limits
 
-- Thumbnail jobs always go to GitHub when GitHub is configured.
+- With `GH_ONLY=1` every job goes to GitHub Actions (requires GitHub configured; request
+  fails with 503 otherwise).
+- Otherwise: thumbnail jobs always go to GitHub when GitHub is configured.
 - `0 < size_hint_bytes <= GH_MAX_FILE_BYTES` → GitHub. Unknown size (0) or bigger than the
   limit → Oracle queue.
 - If GitHub env vars are not configured, everything runs on the Oracle queue.

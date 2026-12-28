@@ -14,6 +14,7 @@ Route decision:
 
 Environment:
   WORKER_API_KEY          required: shared secret the app sends as X-Api-Key
+  HOST                    listen address, default 0.0.0.0 (use 127.0.0.1 on a phone)
   PORT                    default 8080
   GITHUB_TOKEN            fine-grained PAT with Actions:write on GITHUB_REPO (optional)
   GITHUB_REPO             e.g. gattarakesh-star/ranakosamm
@@ -21,6 +22,7 @@ Environment:
   GH_REF                  default main
   GH_ENCRYPT_PUBLIC_KEY   path to the RSA public key PEM (private key lives in repo secret)
   GH_MAX_FILE_BYTES       default 8 GiB
+  GH_ONLY                 set to 1 to send every job to GitHub Actions (no Oracle queue, no VM needed)
   LOCAL_CONCURRENCY       default 2
   REMOTE_DIR              default gdrive:TanaKosam
   CLOUD_JOB_PY            default cloud/cloud_job.py next to this file
@@ -50,6 +52,7 @@ def env(name, default=""):
 
 
 API_KEY = env("WORKER_API_KEY")
+HOST = env("HOST", "0.0.0.0")
 PORT = int(env("PORT", "8080"))
 GITHUB_TOKEN = env("GITHUB_TOKEN")
 GITHUB_REPO = env("GITHUB_REPO")
@@ -57,6 +60,7 @@ GH_WORKFLOW = env("GH_WORKFLOW", "cloud-download.yml")
 GH_REF = env("GH_REF", "main")
 GH_PUBLIC_KEY = env("GH_ENCRYPT_PUBLIC_KEY", "/opt/tanakosam/cloud_public.pem")
 GH_MAX_FILE_BYTES = int(env("GH_MAX_FILE_BYTES", str(8 * 1024 ** 3)))
+GH_ONLY = env("GH_ONLY", "").lower() in ("1", "true", "yes", "on")
 LOCAL_CONCURRENCY = max(1, int(env("LOCAL_CONCURRENCY", "2")))
 REMOTE_DIR = env("REMOTE_DIR", "gdrive:TanaKosam")
 CLOUD_JOB_PY = env("CLOUD_JOB_PY", os.path.join(HERE, "cloud_job.py"))
@@ -408,7 +412,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"ok": True, "github": GH_ENABLED, "local_concurrency": LOCAL_CONCURRENCY})
+            self._send(200, {
+                "ok": True,
+                "github": GH_ENABLED,
+                "gh_only": GH_ONLY,
+                "local_concurrency": LOCAL_CONCURRENCY,
+            })
             return
         if self.path.startswith("/api/jobs/"):
             if not self._authorized():
@@ -466,9 +475,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             size_hint = 0
 
+        if GH_ONLY and not GH_ENABLED:
+            self._send(503, {"error": "GitHub cloud is not configured on this worker"})
+            return
+
         prune_jobs()
         job_id = secrets.token_hex(8)
-        use_github = GH_ENABLED and (is_thumbnail or (0 < size_hint <= GH_MAX_FILE_BYTES))
+        use_github = GH_ENABLED and (
+            GH_ONLY or is_thumbnail or (0 < size_hint <= GH_MAX_FILE_BYTES)
+        )
         route = "github" if use_github else "oracle"
         with LOCK:
             JOBS[job_id] = {
@@ -502,9 +517,9 @@ def main():
     os.makedirs(WORK_DIR, exist_ok=True)
     for _ in range(LOCAL_CONCURRENCY):
         threading.Thread(target=local_worker_loop, daemon=True).start()
-    log("listening on :%d github=%s local_concurrency=%d max_gh_bytes=%d" % (
-        PORT, GH_ENABLED, LOCAL_CONCURRENCY, GH_MAX_FILE_BYTES))
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    log("listening on %s:%d github=%s gh_only=%s local_concurrency=%d max_gh_bytes=%d" % (
+        HOST, PORT, GH_ENABLED, GH_ONLY, LOCAL_CONCURRENCY, GH_MAX_FILE_BYTES))
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
     server.daemon_threads = True
     server.serve_forever()
 
