@@ -30,6 +30,8 @@ Environment:
   YTDLP_BIN, RCLONE_BIN, COOKIES_FILE   passed through to cloud_job.py
 """
 import base64
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -263,45 +265,101 @@ def github_api(method, path, body=None, timeout=40):
         return err.code, parsed
 
 
+def _der_tlv(data, pos):
+    """Read one DER TLV; returns (tag, value_bytes, next_pos). Minimal parser for RSA public keys."""
+    tag = data[pos]
+    pos += 1
+    ln = data[pos]
+    pos += 1
+    if ln & 0x80:
+        nbytes = ln & 0x7F
+        ln = int.from_bytes(data[pos:pos + nbytes], "big")
+        pos += nbytes
+    return tag, data[pos:pos + ln], pos + ln
+
+
+def parse_rsa_public_key(pem_text):
+    """Extract (modulus, exponent) from a PEM SubjectPublicKeyInfo (BEGIN PUBLIC KEY)."""
+    body = "".join(
+        line.strip() for line in pem_text.splitlines()
+        if line.strip() and not line.strip().startswith("-----")
+    )
+    der = base64.b64decode(body)
+    tag, seq, _ = _der_tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("not an RSA public key (outer sequence)")
+    tag, _alg, pos = _der_tlv(seq, 0)
+    tag, bitstr, _ = _der_tlv(seq, pos)
+    if tag != 0x03 or not bitstr or bitstr[0] != 0:
+        raise ValueError("not an RSA public key (bit string)")
+    tag, rseq, _ = _der_tlv(bitstr[1:], 0)
+    if tag != 0x30:
+        raise ValueError("not an RSA public key (inner sequence)")
+    tag, nbytes, pos = _der_tlv(rseq, 0)
+    if tag != 0x02:
+        raise ValueError("not an RSA public key (modulus)")
+    tag, ebytes, _ = _der_tlv(rseq, pos)
+    if tag != 0x02:
+        raise ValueError("not an RSA public key (exponent)")
+    return int.from_bytes(nbytes, "big"), int.from_bytes(ebytes, "big")
+
+
+def _mgf1_sha256(seed, length):
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out += hashlib.sha256(seed + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    return bytes(out[:length])
+
+
+def rsa_oaep_sha256_encrypt(pub_pem, message):
+    """Pure-stdlib RSAES-OAEP encryption with SHA-256/MGF1-SHA256 (matches openssl pkeyutl)."""
+    n, e = parse_rsa_public_key(pub_pem)
+    k = (n.bit_length() + 7) // 8
+    hlen = 32
+    if len(message) > k - 2 * hlen - 2:
+        raise ValueError("message too long for RSA key")
+    lhash = hashlib.sha256(b"").digest()
+    ps = b"\x00" * (k - len(message) - 2 * hlen - 2)
+    db = lhash + ps + b"\x01" + message
+    seed = secrets.token_bytes(hlen)
+    db_mask = _mgf1_sha256(seed, k - hlen - 1)
+    masked_db = bytes(a ^ b for a, b in zip(db, db_mask))
+    seed_mask = _mgf1_sha256(masked_db, hlen)
+    masked_seed = bytes(a ^ b for a, b in zip(seed, seed_mask))
+    em = b"\x00" + masked_seed + masked_db
+    c = pow(int.from_bytes(em, "big"), e, n)
+    return c.to_bytes(k, "big")
+
+
 def encrypt_for_workflow(token_json):
-    """Hybrid encryption: random AES-256-CBC key+IV for the token, RSA-OAEP-SHA256 for the key."""
-    tmp = tempfile.mkdtemp(prefix="enc_", dir=WORK_DIR if os.path.isdir(WORK_DIR) else None)
-    try:
-        key_hex = secrets.token_hex(32)
-        iv_hex = secrets.token_hex(16)
-        tok_in = os.path.join(tmp, "token.json")
-        tok_out = os.path.join(tmp, "token.enc")
-        key_in = os.path.join(tmp, "key.txt")
-        key_out = os.path.join(tmp, "key.enc")
-        with open(tok_in, "w") as f:
-            f.write(token_json)
-        with open(key_in, "w") as f:
-            f.write("%s:%s" % (key_hex, iv_hex))
-        subprocess.run(
-            ["openssl", "enc", "-aes-256-cbc", "-K", key_hex, "-iv", iv_hex, "-in", tok_in, "-out", tok_out],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        subprocess.run(
-            [
-                "openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", GH_PUBLIC_KEY,
-                "-pkeyopt", "rsa_padding_mode:oaep",
-                "-pkeyopt", "rsa_oaep_md:sha256",
-                "-pkeyopt", "rsa_mgf1_md:sha256",
-                "-in", key_in, "-out", key_out,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        with open(tok_out, "rb") as f:
-            enc_token = base64.b64encode(f.read()).decode("ascii")
-        with open(key_out, "rb") as f:
-            enc_key = base64.b64encode(f.read()).decode("ascii")
-        return enc_key, enc_token
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    """Hybrid encryption (pure stdlib, no openssl needed on the worker).
+
+    - random 32-byte key + 16-byte nonce per job;
+    - token encrypted with SHA-256-CTR keystream, authenticated with HMAC-SHA256;
+    - "keyhex:noncehex" encrypted with RSA-OAEP-SHA256 using the repo public key.
+    The GitHub workflow decrypts the key with the private key secret and verifies the HMAC.
+    """
+    with open(GH_PUBLIC_KEY, "r") as f:
+        pub_pem = f.read()
+    key_hex = secrets.token_hex(32)
+    iv_hex = secrets.token_hex(16)
+    master = bytes.fromhex(key_hex)
+    iv = bytes.fromhex(iv_hex)
+    enc_key = hashlib.sha256(master + b"enc").digest()
+    mac_key = hashlib.sha256(master + b"mac").digest()
+    data = token_json.encode("utf-8")
+    stream = bytearray()
+    counter = 0
+    while len(stream) < len(data):
+        stream += hashlib.sha256(enc_key + iv + counter.to_bytes(4, "big")).digest()
+        counter += 1
+    ct = bytes(a ^ b for a, b in zip(data, stream))
+    tag = hmac.new(mac_key, iv + ct, hashlib.sha256).digest()
+    key_material = ("%s:%s" % (key_hex, iv_hex)).encode("ascii")
+    rsa_ct = rsa_oaep_sha256_encrypt(pub_pem, key_material)
+    return base64.b64encode(rsa_ct).decode("ascii"), base64.b64encode(iv + ct + tag).decode("ascii")
 
 
 def run_github_job(job_id, body, token_json):

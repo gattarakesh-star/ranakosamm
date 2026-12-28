@@ -45,10 +45,12 @@ Add the **private** key as a GitHub repository secret named `CLOUD_PRIVATE_KEY`
 including the `-----BEGIN/END PRIVATE KEY-----` lines. The public key stays on the VM
 (`GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem`).
 
-The worker generates a random AES-256 key + IV per job, encrypts the Drive token with
-AES-256-CBC, and encrypts `key:iv` with RSA-OAEP-SHA256 using the public key. Only the
-GitHub runner (which has the repository secret) can decrypt it. The token is passed in
-`workflow_dispatch` inputs and is visible only to people with write access to the repo.
+The worker generates a random 256-bit key + 128-bit nonce per job (pure Python standard
+library — `openssl` is not needed on the worker), encrypts and authenticates the Drive token
+with a SHA-256 keystream + HMAC-SHA256, and encrypts `keyhex:noncehex` with RSA-OAEP-SHA256
+using the public key. Only the GitHub runner (which has the repository secret) can decrypt
+it. The token is passed in `workflow_dispatch` inputs and is visible only to people with
+write access to the repo.
 
 ### 2. GitHub token for the worker
 
