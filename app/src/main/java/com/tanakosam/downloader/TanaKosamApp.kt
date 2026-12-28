@@ -10,6 +10,7 @@ import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.engine.YtDlpEngineImpl
+import com.tanakosam.downloader.data.settings.AppIconManager
 import com.tanakosam.downloader.data.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,7 @@ class TanaKosamApp : Application() {
         instance = this
         engine = YtDlpEngineImpl(applicationContext)
         settings = SettingsRepository(applicationContext)
+        AppIconManager.sync(applicationContext)
         DownloadManager.init(applicationContext)
         DriveManager.init(applicationContext)
         CloudManager.init(applicationContext)

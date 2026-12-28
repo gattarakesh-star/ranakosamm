@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Black glass disc -->
+    <path
+        android:fillColor="#15161D"
+        android:strokeColor="#3C3E4F"
+        android:strokeWidth="1.2"
+        android:pathData="M54,20 A34,34 0 1 1 54,88 A34,34 0 1 1 54,20 Z" />
+    <!-- Glass sheen on the upper-left rim -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.30"
+        android:strokeWidth="1.4"
+        android:strokeLineCap="round"
+        android:pathData="M31,45 A25,25 0 0 1 43,31" />
+    <!-- Download glyph -->
+    <group
+        android:translateX="24"
+        android:translateY="22"
+        android:scaleX="2.5"
+        android:scaleY="2.5">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M19,9h-4V3H9v6H5l7,7 7,-7zM5,18v2h14v-2H5z" />
+    </group>
+</vector>

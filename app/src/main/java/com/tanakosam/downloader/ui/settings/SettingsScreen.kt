@@ -1,8 +1,13 @@
 package com.tanakosam.downloader.ui.settings
 
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
@@ -10,6 +15,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Cookie
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -21,19 +28,27 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.BuildConfig
+import com.tanakosam.downloader.R
 import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.YtDlpEngine
+import com.tanakosam.downloader.data.settings.AppIcon
+import com.tanakosam.downloader.data.settings.AppIconManager
 import com.tanakosam.downloader.data.settings.SettingsRepository
 import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
@@ -142,6 +157,16 @@ fun SettingsScreen(
         ) {
 
             Spacer(Modifier.height(4.dp))
+
+            // APP ICON
+
+            SettingsSection(
+                title = "App icon",
+                subtitle = "Change Tana Kosam's icon on your home screen",
+                icon = Icons.Default.Palette
+            ) {
+                AppIconPicker()
+            }
 
             // APPEARANCE AND PREFERENCES
 
@@ -1043,6 +1068,169 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(10.dp))
         }
+    }
+}
+
+@Composable
+private fun AppIconPicker() {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    var selected by remember { mutableStateOf(AppIconManager.current(context)) }
+
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AppIcon.values().forEach { icon ->
+                val isSelected = selected == icon
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            if (!isSelected) {
+                                val ok = AppIconManager.apply(context, icon)
+                                if (ok) {
+                                    selected = icon
+                                    Toast.makeText(
+                                        context,
+                                        "App icon changed to ${icon.label}. If your home screen doesn't update in a few seconds, restart your launcher.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        "Couldn't change the app icon on this device.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                        .padding(vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(15.dp))
+                            .then(
+                                if (isSelected) {
+                                    Modifier.border(2.dp, colors.primary, RoundedCornerShape(15.dp))
+                                } else {
+                                    Modifier.border(
+                                        1.dp,
+                                        colors.outlineVariant.copy(alpha = 0.6f),
+                                        RoundedCornerShape(15.dp)
+                                    )
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when (icon) {
+                            AppIcon.CLASSIC -> {
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(0xFF4C1D95), Color(0xFF3B0764))
+                                            )
+                                        )
+                                )
+                                Image(
+                                    painter = painterResource(R.mipmap.ic_launcher_foreground),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                            }
+                            AppIcon.VIOLET -> {
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(0xFF6D28D9), Color(0xFF4C1D95))
+                                            )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Download,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                            }
+                            AppIcon.OBSIDIAN -> {
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(Color(0xFF050506)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF15161D))
+                                            .border(1.dp, Color(0xFF3C3E4F), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Download,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            AppIcon.OCEAN -> {
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .background(
+                                            Brush.linearGradient(
+                                                listOf(Color(0xFF1D4ED8), Color(0xFF172554))
+                                            )
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Download,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    Text(
+                        text = icon.label,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isSelected) colors.primary else colors.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Text(
+            text = "Your chosen icon replaces the one on your home screen within a few seconds. If your launcher doesn't refresh it, restart the launcher or re-add the app shortcut.",
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = colors.onSurfaceVariant
+        )
     }
 }
 
