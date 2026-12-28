@@ -1,5 +1,13 @@
 package com.tanakosam.downloader.domain.model
 
+data class PlaylistEntry(
+    val id: String?,
+    val url: String,
+    val title: String,
+    val thumbnail: String?,
+    val durationSeconds: Long?
+)
+
 data class VideoMeta(
     val url: String,
     val id: String?,
@@ -7,7 +15,10 @@ data class VideoMeta(
     val thumbnail: String?,
     val uploader: String?,
     val durationSeconds: Long?,
-    val formats: List<FormatOption>
+    val formats: List<FormatOption>,
+    /** True when this is a playlist link; formats then apply to every entry. */
+    val isPlaylist: Boolean = false,
+    val playlistEntries: List<PlaylistEntry> = emptyList()
 )
 
 data class FormatOption(

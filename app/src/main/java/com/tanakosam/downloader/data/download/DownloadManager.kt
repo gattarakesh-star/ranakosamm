@@ -15,6 +15,7 @@ import com.tanakosam.downloader.data.db.DownloadEntity
 import com.tanakosam.downloader.data.download.service.DownloadService
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.DownloadProgress
+import com.tanakosam.downloader.domain.model.PlaylistEntry
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
@@ -151,6 +152,59 @@ object DownloadManager {
         return task
     }
 
+    /**
+     * Adds one download task per playlist entry (each entry is downloaded individually so it
+     * shows its own progress, can be canceled/retried, and can upload to Google Drive).
+     */
+    fun enqueuePlaylist(
+        context: Context,
+        playlistTitle: String,
+        entries: List<PlaylistEntry>,
+        formatId: String?,
+        formatLabel: String,
+        isAudioOnly: Boolean,
+        audioFormat: String? = null,
+        uploadToDrive: Boolean = false
+    ): Int {
+        if (!dbReady) init(context)
+        if (entries.isEmpty()) return 0
+        val appContext = context.applicationContext
+        val now = System.currentTimeMillis()
+        val created = ArrayList<DownloadTask>(entries.size)
+        entries.forEachIndexed { index, entry ->
+            val task = DownloadTask(
+                id = UUID.randomUUID().toString(),
+                url = entry.url,
+                title = entry.title.ifBlank { "$playlistTitle - ${index + 1}" },
+                thumbnail = entry.thumbnail,
+                formatId = formatId,
+                formatLabel = formatLabel,
+                isAudioOnly = isAudioOnly,
+                audioFormat = audioFormat,
+                createdAt = now - index
+            )
+            if (uploadToDrive) autoDriveUploadIds.add(task.id)
+            created += task
+        }
+        _tasks.update { list -> created + list }
+        scope.launch {
+            for (task in created) {
+                runCatching { db.downloadDao().insert(toEntity(task)) }
+            }
+        }
+        for (task in created) {
+            scope.launch { runTask(appContext, task.id) }
+        }
+        try {
+            appContext.startForegroundService(
+                Intent(appContext, DownloadService::class.java)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start foreground service", e)
+        }
+        return created.size
+    }
+
     fun cancel(taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
         if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED) {
@@ -279,6 +333,23 @@ object DownloadManager {
      */
     fun buildYtDlpFormatArgs(isAudioOnly: Boolean, formatId: String?, audioFormat: String?): List<String> {
         if (isImageFormat(formatId)) return emptyList()
+        // Playlist tasks: the chosen quality/format is applied to every entry with a generic
+        // yt-dlp selector (the exact format ids differ from video to video).
+        if (formatId?.startsWith("plaudio:") == true) {
+            val fmt = formatId.removePrefix("plaudio:").lowercase(Locale.US)
+                .takeIf { it == "mp3" || it == "m4a" || it == "opus" } ?: "mp3"
+            return listOf("-f", "bestaudio/best", "-x", "--audio-format", fmt, "--audio-quality", "0")
+        }
+        if (formatId?.startsWith("plvideo:") == true) {
+            val cap = formatId.removePrefix("plvideo:")
+            val height = cap.toIntOrNull()
+            val selector = if (height == null || height <= 0) {
+                "bestvideo+bestaudio/best"
+            } else {
+                "bestvideo[height<=$height][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$height]+bestaudio/best[height<=$height]/bestvideo+bestaudio/best"
+            }
+            return listOf("-f", selector, "--merge-output-format", "mp4")
+        }
         if (isAudioOnly) {
             // Audio options carry the exact source stream and the explicit target format:
             //   audiomp3:<id>   -> best audio converted to MP3

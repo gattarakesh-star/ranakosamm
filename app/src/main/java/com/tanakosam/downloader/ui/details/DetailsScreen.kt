@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -72,6 +73,7 @@ import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.ui.common.DriveConnectDialog
 import com.tanakosam.downloader.domain.model.FormatOption
+import com.tanakosam.downloader.domain.model.PlaylistEntry
 import com.tanakosam.downloader.ui.common.formatBytes
 
 private enum class FormatCategory(val title: String, val subtitle: String) {
@@ -88,7 +90,8 @@ private data class DriveUploadRequest(
     val formatId: String,
     val formatLabel: String,
     val isAudioOnly: Boolean,
-    val audioFormat: String?
+    val audioFormat: String?,
+    val playlistEntries: List<PlaylistEntry> = emptyList()
 )
 
 private val THUMBNAIL_OPTION = FormatOption(
@@ -126,40 +129,46 @@ fun DetailsScreen(
         vm.load(url)
     }
 
+    fun enqueueRequest(req: DriveUploadRequest, uploadToDrive: Boolean) {
+        if (req.playlistEntries.isNotEmpty()) {
+            DownloadManager.enqueuePlaylist(
+                context = context,
+                playlistTitle = req.title,
+                entries = req.playlistEntries,
+                formatId = req.formatId,
+                formatLabel = req.formatLabel,
+                isAudioOnly = req.isAudioOnly,
+                audioFormat = req.audioFormat,
+                uploadToDrive = uploadToDrive
+            )
+        } else {
+            DownloadManager.enqueue(
+                context = context,
+                url = req.url,
+                title = req.title,
+                thumbnail = req.thumbnail,
+                formatId = req.formatId,
+                formatLabel = req.formatLabel,
+                isAudioOnly = req.isAudioOnly,
+                audioFormat = req.audioFormat,
+                uploadToDrive = uploadToDrive
+            )
+        }
+        onOpenDownloads()
+    }
+
     // Once Google sign-in succeeds, automatically start the requested Drive upload.
     LaunchedEffect(driveAuth, pendingDriveUpload) {
         val req = pendingDriveUpload
         if (req != null && driveAuth is DriveAuthState.Success) {
             pendingDriveUpload = null
-            DownloadManager.enqueue(
-                context = context,
-                url = req.url,
-                title = req.title,
-                thumbnail = req.thumbnail,
-                formatId = req.formatId,
-                formatLabel = req.formatLabel,
-                isAudioOnly = req.isAudioOnly,
-                audioFormat = req.audioFormat,
-                uploadToDrive = true
-            )
-            onOpenDownloads()
+            enqueueRequest(req, uploadToDrive = true)
         }
     }
 
     fun startDriveUpload(req: DriveUploadRequest) {
         if (DriveManager.hasConfig()) {
-            DownloadManager.enqueue(
-                context = context,
-                url = req.url,
-                title = req.title,
-                thumbnail = req.thumbnail,
-                formatId = req.formatId,
-                formatLabel = req.formatLabel,
-                isAudioOnly = req.isAudioOnly,
-                audioFormat = req.audioFormat,
-                uploadToDrive = true
-            )
-            onOpenDownloads()
+            enqueueRequest(req, uploadToDrive = true)
         } else {
             // Not connected yet: open the Google Drive sign-in page in the browser and
             // continue the upload automatically when the user comes back signed in.
@@ -177,7 +186,7 @@ fun DetailsScreen(
             TopAppBar(
                 title = {
                     Text(
-                        "Video details",
+                        if (state.meta?.isPlaylist == true) "Playlist details" else "Video details",
                         fontWeight = FontWeight.Bold
                     )
                 },
@@ -208,6 +217,8 @@ fun DetailsScreen(
                     selected.formatId.startsWith("audiomp3:") -> "mp3"
                     selected.formatId.startsWith("audiom4a:") -> "m4a"
                     selected.formatId.startsWith("audioopus:") -> "opus"
+                    selected.formatId.startsWith("plaudio:") ->
+                        selected.formatId.removePrefix("plaudio:")
                     else -> audioPref
                 }
                 Surface(
@@ -219,16 +230,28 @@ fun DetailsScreen(
                     ) {
                         Button(
                             onClick = {
-                                DownloadManager.enqueue(
-                                    context = context,
-                                    url = meta.url,
-                                    title = meta.title,
-                                    thumbnail = meta.thumbnail,
-                                    formatId = selected.formatId,
-                                    formatLabel = selected.label,
-                                    isAudioOnly = selected.isAudioOnly,
-                                    audioFormat = audioFormat
-                                )
+                                if (meta.isPlaylist) {
+                                    DownloadManager.enqueuePlaylist(
+                                        context = context,
+                                        playlistTitle = meta.title,
+                                        entries = meta.playlistEntries,
+                                        formatId = selected.formatId,
+                                        formatLabel = selected.label,
+                                        isAudioOnly = selected.isAudioOnly,
+                                        audioFormat = audioFormat
+                                    )
+                                } else {
+                                    DownloadManager.enqueue(
+                                        context = context,
+                                        url = meta.url,
+                                        title = meta.title,
+                                        thumbnail = meta.thumbnail,
+                                        formatId = selected.formatId,
+                                        formatLabel = selected.label,
+                                        isAudioOnly = selected.isAudioOnly,
+                                        audioFormat = audioFormat
+                                    )
+                                }
 
                                 onOpenDownloads()
                             },
@@ -243,7 +266,11 @@ fun DetailsScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                "Download now",
+                                if (meta.isPlaylist) {
+                                    "Download all ${meta.playlistEntries.size} videos"
+                                } else {
+                                    "Download now"
+                                },
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -261,7 +288,8 @@ fun DetailsScreen(
                                         formatId = selected.formatId,
                                         formatLabel = selected.label,
                                         isAudioOnly = selected.isAudioOnly,
-                                        audioFormat = audioFormat
+                                        audioFormat = audioFormat,
+                                        playlistEntries = meta.playlistEntries
                                     )
                                 )
                             },
@@ -276,7 +304,11 @@ fun DetailsScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                "Upload to Google Drive",
+                                if (meta.isPlaylist) {
+                                    "Upload playlist to Google Drive"
+                                } else {
+                                    "Upload to Google Drive"
+                                },
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -301,7 +333,7 @@ fun DetailsScreen(
                         CircularProgressIndicator()
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            "Analyzing video...",
+                            "Analyzing link...",
                             color = colors.onSurfaceVariant
                         )
                     }
@@ -336,7 +368,7 @@ fun DetailsScreen(
                             Spacer(Modifier.height(16.dp))
 
                             Text(
-                                "Unable to analyze video",
+                                "Unable to analyze link",
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -369,7 +401,8 @@ fun DetailsScreen(
                     if (hasAudioOptions) add(FormatCategory.AUDIO_ONLY)
                     if (hasImageOptions) add(FormatCategory.IMAGES)
                     // Image posts only have photos: skip the duplicate thumbnail option.
-                    if (!imageOnlyPost) add(FormatCategory.THUMBNAIL)
+                    // Playlists download every entry, so a single thumbnail option is not offered.
+                    if (!imageOnlyPost && !meta.isPlaylist) add(FormatCategory.THUMBNAIL)
                 }
 
                 LazyColumn(
@@ -409,6 +442,16 @@ fun DetailsScreen(
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis
                             )
+
+                            if (meta.isPlaylist) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "Playlist • ${meta.playlistEntries.size} videos",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary
+                                )
+                            }
 
                             val uploader = meta.uploader?.takeIf { it.isNotBlank() }
                             val duration = formatDuration(meta.durationSeconds)
@@ -480,10 +523,13 @@ fun DetailsScreen(
                             Spacer(Modifier.height(5.dp))
 
                             Text(
-                                if (imageOnlyPost) {
-                                    "Pick the Images category to download the photo(s) from this post."
-                                } else {
-                                    "Pick a category, then a quality. Every video option includes video + audio in one file."
+                                when {
+                                    imageOnlyPost ->
+                                        "Pick the Images category to download the photo(s) from this post."
+                                    meta.isPlaylist ->
+                                        "Pick a category, then a quality or audio format. The same choice is applied to all ${meta.playlistEntries.size} videos in this playlist."
+                                    else ->
+                                        "Pick a category, then a quality. Every video option includes video + audio in one file."
                                 },
                                 fontSize = 13.sp,
                                 color = colors.onSurfaceVariant
@@ -686,6 +732,11 @@ fun DetailsScreen(
 
                         val bytes = format.fileSizeBytes
                         val sizeText = when {
+                            meta.isPlaylist -> if (format.isAudioOnly) {
+                                "Audio for every video • saved to Music/TanaKosam"
+                            } else {
+                                "Quality cap for every video • saved to Movies/TanaKosam"
+                            }
                             format.isImage -> if (format.ext == null) {
                                 "Downloads all photos to Pictures/TanaKosam"
                             } else {
@@ -785,13 +836,85 @@ fun DetailsScreen(
                                 Spacer(Modifier.width(10.dp))
 
                                 Text(
-                                    "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
-                                        "4K videos also offer MP3 and Opus audio muxed with the video. " +
-                                        "Thumbnails and Instagram image posts are saved as photos in Pictures/TanaKosam.",
+                                    if (meta.isPlaylist) {
+                                        "Every video in this playlist becomes its own download in the Downloads tab, " +
+                                            "so you can track progress, cancel, retry, or upload each one to Google Drive. " +
+                                            "Videos are saved to Movies/TanaKosam, audio to Music/TanaKosam."
+                                    } else {
+                                        "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
+                                            "4K videos also offer MP3 and Opus audio muxed with the video. " +
+                                            "Thumbnails and Instagram image posts are saved as photos in Pictures/TanaKosam."
+                                    },
                                     fontSize = 12.sp,
                                     color = colors.onSurfaceVariant,
                                     lineHeight = 18.sp
                                 )
+                            }
+                        }
+                    }
+
+                    if (meta.isPlaylist && meta.playlistEntries.isNotEmpty()) {
+                        item {
+                            Column {
+                                Text(
+                                    "Videos in this playlist",
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "${meta.playlistEntries.size} videos • tap Download all to get the entire playlist",
+                                    fontSize = 13.sp,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        itemsIndexed(
+                            items = meta.playlistEntries,
+                            key = { index, entry -> "${index}_${entry.id ?: entry.url}" }
+                        ) { index, entry ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = colors.surface
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${index + 1}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.primary,
+                                        modifier = Modifier.width(28.dp)
+                                    )
+
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            entry.title,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+
+                                        val entryDuration = formatDuration(entry.durationSeconds)
+                                        if (entryDuration != null) {
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                entryDuration,
+                                                fontSize = 11.sp,
+                                                color = colors.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

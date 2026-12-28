@@ -1,9 +1,11 @@
 package com.tanakosam.downloader.data.engine
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import com.tanakosam.downloader.data.settings.SettingsRepository
 import com.tanakosam.downloader.domain.model.FormatOption
+import com.tanakosam.downloader.domain.model.PlaylistEntry
 import com.tanakosam.downloader.domain.model.VideoMeta
 import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
@@ -136,6 +138,9 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 val init = initialize()
                 init.getOrThrow()
             }
+            if (isSitePlaylistUrl(cleanUrl)) {
+                return@runCatching analyzePlaylist(cleanUrl)
+            }
             val isInstagram = InstagramImageExtractor.isInstagramUrl(cleanUrl)
             val primary = runCatching { analyzeWithYtDlp(cleanUrl) }
             val primaryMeta = primary.getOrNull()
@@ -186,6 +191,181 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         }.onFailure {
             Log.e(TAG, "getVideoMeta failed for $cleanUrl", it)
         }
+    }
+
+    private fun isYouTubeHost(host: String): Boolean =
+        host == "youtube.com" || host.endsWith(".youtube.com") ||
+            host == "youtu.be" || host == "youtube-nocookie.com" ||
+            host.endsWith(".youtube-nocookie.com")
+
+    /** True for a playlist link (e.g. youtube.com/playlist?list=...) rather than a single video. */
+    private fun isSitePlaylistUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url.trim()) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase(Locale.US).orEmpty()
+        val list = uri.getQueryParameter("list")?.takeIf { it.isNotBlank() }
+        val path = uri.path.orEmpty().trimEnd('/').lowercase(Locale.US)
+        val hasVideo = !uri.getQueryParameter("v").isNullOrBlank()
+        if (isYouTubeHost(host)) {
+            if (path == "/playlist" && list != null) return true
+            // watch?list=... without a video id is a playlist; watch?v=...&list=... stays a single video.
+            return list != null && !hasVideo
+        }
+        if (path.contains("playlist")) return true
+        return list != null && !hasVideo && path.contains("watch")
+    }
+
+    private fun isYouTubeUrl(url: String): Boolean {
+        val host = runCatching { URL(url.trim()).host?.lowercase(Locale.US) }.getOrNull() ?: return false
+        return isYouTubeHost(host)
+    }
+
+    /**
+     * Fast playlist analysis: `--flat-playlist` only asks the site for the list of entries
+     * (id, title, duration, thumbnail) instead of resolving formats for every video, which
+     * keeps analysis quick even for large playlists.
+     */
+    private suspend fun analyzePlaylist(targetUrl: String): VideoMeta {
+        val request = YoutubeDLRequest(targetUrl)
+        request.addOption("--flat-playlist")
+        request.addOption("--dump-single-json")
+        request.addOption("--skip-download")
+        request.addOption("--no-warnings")
+        addCookies(request)
+        addJsRuntime(request)
+        val response = YoutubeDL.getInstance().execute(request, "analyze-playlist-${System.nanoTime()}")
+        val out = response.out.orEmpty()
+        val start = out.indexOf('{')
+        val end = out.lastIndexOf('}')
+        if (start < 0 || end <= start) {
+            val detail = response.err.orEmpty().lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("WARNING") }
+            throw RuntimeException(detail ?: "Could not read this playlist.")
+        }
+        val root = runCatching { org.json.JSONObject(out.substring(start, end + 1)) }.getOrElse {
+            throw RuntimeException("Could not read this playlist.")
+        }
+        val youtubePlaylist = isYouTubeUrl(targetUrl)
+        val entries = ArrayList<PlaylistEntry>()
+        val entriesJson = root.optJSONArray("entries")
+        if (entriesJson != null) {
+            for (i in 0 until entriesJson.length()) {
+                val item = entriesJson.optJSONObject(i) ?: continue
+                val id = item.optString("id").trim().takeIf { it.isNotBlank() && it != "null" }
+                val rawUrl = item.optString("url").trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                val resolvedUrl = when {
+                    youtubePlaylist && id != null -> "https://www.youtube.com/watch?v=$id"
+                    rawUrl != null -> rawUrl
+                    id != null && isYouTubeUrl(rawUrl.orEmpty()) -> "https://www.youtube.com/watch?v=$id"
+                    else -> null
+                } ?: continue
+                val title = item.optString("title").trim().takeIf { it.isNotBlank() }
+                    ?: "Video ${entries.size + 1}"
+                val duration = item.optDouble("duration", 0.0).takeIf { it > 0.0 }?.toLong()
+                val thumbnail = if (youtubePlaylist && id != null) {
+                    "https://i.ytimg.com/vi/$id/hqdefault.jpg"
+                } else {
+                    bestThumbnail(item.optJSONArray("thumbnails"))
+                }
+                entries += PlaylistEntry(
+                    id = id,
+                    url = resolvedUrl,
+                    title = title,
+                    thumbnail = thumbnail,
+                    durationSeconds = duration
+                )
+            }
+        }
+        if (entries.isEmpty()) {
+            throw RuntimeException("No downloadable videos found in this playlist.")
+        }
+        val totalDuration = entries.sumOf { it.durationSeconds ?: 0L }.takeIf { it > 0L }
+        val title = root.optString("title").trim().takeIf { it.isNotBlank() } ?: "Playlist"
+        val uploader = root.optString("uploader").trim().takeIf { it.isNotBlank() }
+            ?: root.optString("channel").trim().takeIf { it.isNotBlank() }
+        val thumbnail = bestThumbnail(root.optJSONArray("thumbnails")) ?: entries.first().thumbnail
+        Log.i(TAG, "Analyzed playlist $title (${entries.size} videos)")
+        return VideoMeta(
+            url = targetUrl,
+            id = root.optString("id").trim().takeIf { it.isNotBlank() },
+            title = title,
+            thumbnail = thumbnail,
+            uploader = uploader,
+            durationSeconds = totalDuration,
+            formats = playlistFormatOptions(),
+            isPlaylist = true,
+            playlistEntries = entries
+        )
+    }
+
+    private fun bestThumbnail(arr: org.json.JSONArray?): String? {
+        if (arr == null) return null
+        var best: String? = null
+        var bestArea = -1L
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val url = obj.optString("url")
+            if (!url.startsWith("http")) continue
+            val area = obj.optInt("width", 0).toLong() * obj.optInt("height", 0).toLong()
+            if (area >= bestArea) {
+                bestArea = area
+                best = url
+            }
+        }
+        return best
+    }
+
+    /**
+     * Synthetic quality options for playlists. They are applied per video (with a height cap)
+     * instead of reusing one specific video's format ids, so every entry downloads cleanly.
+     */
+    private fun playlistFormatOptions(): List<FormatOption> {
+        val options = mutableListOf<FormatOption>()
+        options += FormatOption(
+            formatId = "plvideo:best",
+            label = "Best available • Video + Audio",
+            ext = "mp4",
+            height = null,
+            vcodec = null,
+            acodec = null,
+            fileSizeBytes = null,
+            isAudioOnly = false,
+            isVideoOnly = false,
+            sizeIsEstimate = true
+        )
+        for (height in listOf(2160, 1440, 1080, 720, 480, 360)) {
+            options += FormatOption(
+                formatId = "plvideo:$height",
+                label = "Up to ${height}p • Video + Audio",
+                ext = "mp4",
+                height = height,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = true
+            )
+        }
+        for ((fmt, label) in listOf(
+            "mp3" to "MP3",
+            "m4a" to "M4A",
+            "opus" to "Opus"
+        )) {
+            options += FormatOption(
+                formatId = "plaudio:$fmt",
+                label = "Audio only • $label",
+                ext = fmt,
+                height = null,
+                vcodec = null,
+                acodec = fmt,
+                fileSizeBytes = null,
+                isAudioOnly = true,
+                isVideoOnly = false,
+                sizeIsEstimate = true
+            )
+        }
+        return options
     }
 
     private fun looksLikePlaceholderMeta(meta: VideoMeta): Boolean {
