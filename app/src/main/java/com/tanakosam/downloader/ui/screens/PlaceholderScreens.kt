@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadStatus
 import com.tanakosam.downloader.data.drive.DriveManager
@@ -35,10 +37,14 @@ import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 @Composable
 fun DownloadsScreen(onBack: () -> Unit) {
 
-    val tasks by DownloadManager.tasks.collectAsState()
+    val localTasks by DownloadManager.tasks.collectAsState()
+    val cloudTasks by CloudManager.tasks.collectAsState()
     val uploads by DriveManager.uploads.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val tasks = remember(localTasks, cloudTasks) {
+        (localTasks + cloudTasks).sortedByDescending { it.createdAt }
+    }
 
     Scaffold(
         containerColor = colors.background,
@@ -138,9 +144,10 @@ fun DownloadsScreen(onBack: () -> Unit) {
 
                     val outputSize = remember(
                         task.outputPath,
-                        task.status
+                        task.status,
+                        task.isCloud
                     ) {
-                        if (task.status == DownloadStatus.COMPLETED) {
+                        if (!task.isCloud && task.status == DownloadStatus.COMPLETED) {
                             outputFileSizeBytes(
                                 context,
                                 task.outputPath
@@ -160,11 +167,21 @@ fun DownloadsScreen(onBack: () -> Unit) {
                         error = task.error,
                         outputPath = task.outputPath,
                         outputSize = outputSize,
+                        isCloud = task.isCloud,
+                        cloudRoute = task.cloudRoute,
+                        cloudMessage = task.cloudMessage,
                         onCancel = {
                             DownloadManager.cancel(task.id)
                         },
                         onRetry = {
-                            DownloadManager.retry(context, task.id)
+                            if (task.isCloud) {
+                                CloudManager.retry(task.id)
+                            } else {
+                                DownloadManager.retry(context, task.id)
+                            }
+                        },
+                        onRemoveCloud = {
+                            CloudManager.remove(task.id)
                         },
                         uploadState = uploads[task.id],
                         onUploadToDrive = {
@@ -192,6 +209,10 @@ private fun DownloadTaskCard(
     outputSize: Long?,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
+    isCloud: Boolean = false,
+    cloudRoute: String? = null,
+    cloudMessage: String? = null,
+    onRemoveCloud: () -> Unit = {},
     uploadState: DriveUploadState? = null,
     onUploadToDrive: () -> Unit = {}
 ) {
@@ -200,6 +221,14 @@ private fun DownloadTaskCard(
     val isActive = status == DownloadStatus.RUNNING ||
             status == DownloadStatus.QUEUED
 
+    val routeLabel = when (cloudRoute) {
+        "github" -> "GitHub"
+        "oracle" -> "Oracle"
+        else -> "Cloud"
+    }
+
+    val displayFormat = if (isCloud) "$format • Cloud ($routeLabel)" else format
+
     val statusColor = when (status) {
         DownloadStatus.COMPLETED -> colors.primary
         DownloadStatus.FAILED -> colors.error
@@ -207,25 +236,45 @@ private fun DownloadTaskCard(
         else -> colors.secondary
     }
 
-    val statusText = when (status) {
-        DownloadStatus.QUEUED -> "Waiting in queue"
+    val statusText = if (isCloud) {
+        when (status) {
+            DownloadStatus.QUEUED ->
+                cloudMessage?.takeIf { it.isNotBlank() } ?: "Queued on $routeLabel cloud"
 
-        DownloadStatus.RUNNING ->
-            "${progress.toInt()}% • ${speed.ifBlank { "Downloading" }} • ETA ${eta.ifBlank { "--" }}"
+            DownloadStatus.RUNNING ->
+                "${progress.toInt()}% • ${cloudMessage?.takeIf { it.isNotBlank() } ?: "Working on $routeLabel cloud"}"
 
-        DownloadStatus.COMPLETED ->
-            if (outputSize != null && outputSize > 0) {
-                "Completed • ${formatBytes(outputSize)}"
-            } else {
-                "Completed"
-            }
+            DownloadStatus.COMPLETED ->
+                cloudMessage?.takeIf { it.isNotBlank() } ?: "Uploaded to Google Drive"
 
-        DownloadStatus.FAILED ->
-            "Failed: ${error.orEmpty()}"
+            DownloadStatus.FAILED ->
+                "Failed: ${error.orEmpty()}"
 
-        DownloadStatus.CANCELED -> "Download canceled"
+            DownloadStatus.CANCELED -> "Canceled"
 
-        DownloadStatus.PAUSED -> "Paused"
+            DownloadStatus.PAUSED -> "Paused"
+        }
+    } else {
+        when (status) {
+            DownloadStatus.QUEUED -> "Waiting in queue"
+
+            DownloadStatus.RUNNING ->
+                "${progress.toInt()}% • ${speed.ifBlank { "Downloading" }} • ETA ${eta.ifBlank { "--" }}"
+
+            DownloadStatus.COMPLETED ->
+                if (outputSize != null && outputSize > 0) {
+                    "Completed • ${formatBytes(outputSize)}"
+                } else {
+                    "Completed"
+                }
+
+            DownloadStatus.FAILED ->
+                "Failed: ${error.orEmpty()}"
+
+            DownloadStatus.CANCELED -> "Download canceled"
+
+            DownloadStatus.PAUSED -> "Paused"
+        }
     }
 
     Card(
@@ -288,7 +337,7 @@ private fun DownloadTaskCard(
                     Spacer(Modifier.height(4.dp))
 
                     Text(
-                        format,
+                        displayFormat,
                         fontSize = 12.sp,
                         color = colors.onSurfaceVariant
                     )
@@ -323,13 +372,21 @@ private fun DownloadTaskCard(
                 Spacer(Modifier.height(8.dp))
 
                 Text(
-                    outputPath,
+                    if (isCloud) {
+                        "Google Drive: " + outputPath
+                            .removePrefix("gdrive:")
+                            .removePrefix("Google Drive: ")
+                            .trimStart('/')
+                    } else {
+                        outputPath
+                    },
                     fontSize = 11.sp,
                     color = colors.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
 
+                if (!isCloud) {
                 Spacer(Modifier.height(10.dp))
 
                 Divider(color = colors.outlineVariant)
@@ -441,11 +498,13 @@ private fun DownloadTaskCard(
                         }
                     }
                 }
+                }
             }
 
-            if (isActive ||
+            if ((isActive && !isCloud) ||
                 status == DownloadStatus.FAILED ||
-                status == DownloadStatus.CANCELED
+                status == DownloadStatus.CANCELED ||
+                (isCloud && status == DownloadStatus.COMPLETED)
             ) {
                 Spacer(Modifier.height(10.dp))
 
@@ -456,7 +515,7 @@ private fun DownloadTaskCard(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (isActive) {
+                    if (isActive && !isCloud) {
                         TextButton(onClick = onCancel) {
                             Icon(
                                 Icons.Default.Close,
@@ -477,6 +536,19 @@ private fun DownloadTaskCard(
                             )
                             Spacer(Modifier.width(5.dp))
                             Text("Retry")
+                        }
+                    }
+
+                    if (isCloud &&
+                        (status == DownloadStatus.COMPLETED || status == DownloadStatus.FAILED)
+                    ) {
+                        TextButton(onClick = onRemoveCloud) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text("Remove")
                         }
                     }
                 }

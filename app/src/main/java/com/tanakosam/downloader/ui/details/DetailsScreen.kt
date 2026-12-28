@@ -18,12 +18,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -36,12 +38,14 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -63,7 +67,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.tanakosam.downloader.TanaKosamApp
+import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.download.DownloadManager
+import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.ui.common.formatBytes
 
@@ -100,6 +106,7 @@ fun DetailsScreen(
 
     var category by remember(url) { mutableStateOf(FormatCategory.VIDEO_AUDIO) }
     var categoryExpanded by remember { mutableStateOf(false) }
+    var cloudDialogMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(url) {
         vm.load(url)
@@ -145,47 +152,101 @@ fun DetailsScreen(
             }
 
             if (meta != null && selected != null) {
+                val audioFormat = when {
+                    !selected.isAudioOnly -> null
+                    selected.formatId.startsWith("audiomp3:") -> "mp3"
+                    selected.formatId.startsWith("audiom4a:") -> "m4a"
+                    selected.formatId.startsWith("audioopus:") -> "opus"
+                    else -> audioPref
+                }
                 Surface(
                     tonalElevation = 4.dp,
                     color = colors.surface
                 ) {
-                    Button(
-                        onClick = {
-                            DownloadManager.enqueue(
-                                context = context,
-                                url = meta.url,
-                                title = meta.title,
-                                thumbnail = meta.thumbnail,
-                                formatId = selected.formatId,
-                                formatLabel = selected.label,
-                                isAudioOnly = selected.isAudioOnly,
-                                audioFormat = when {
-                                    !selected.isAudioOnly -> null
-                                    selected.formatId.startsWith("audiomp3:") -> "mp3"
-                                    selected.formatId.startsWith("audiom4a:") -> "m4a"
-                                    selected.formatId.startsWith("audioopus:") -> "opus"
-                                    else -> audioPref
-                                }
-                            )
-
-                            onOpenDownloads()
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 12.dp)
-                            .height(54.dp),
-                        shape = RoundedCornerShape(16.dp)
+                    Column(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
                     ) {
-                        Icon(
-                            Icons.Default.Download,
-                            contentDescription = null
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            "Download now",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Button(
+                            onClick = {
+                                DownloadManager.enqueue(
+                                    context = context,
+                                    url = meta.url,
+                                    title = meta.title,
+                                    thumbnail = meta.thumbnail,
+                                    formatId = selected.formatId,
+                                    formatLabel = selected.label,
+                                    isAudioOnly = selected.isAudioOnly,
+                                    audioFormat = audioFormat
+                                )
+
+                                onOpenDownloads()
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "Download now",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        OutlinedButton(
+                            onClick = {
+                                when {
+                                    !DriveManager.hasConfig() -> {
+                                        cloudDialogMessage =
+                                            "Connect Google Drive first in Settings → Google Drive, then try again."
+                                    }
+                                    TanaKosamApp.instance.settings.cloudWorkerUrl.isBlank() -> {
+                                        cloudDialogMessage =
+                                            "Cloud upload is not set up yet. Add the cloud worker URL in Settings → Cloud upload."
+                                    }
+                                    else -> {
+                                        CloudManager.submit(
+                                            context = context,
+                                            url = meta.url,
+                                            title = meta.title,
+                                            thumbnail = meta.thumbnail,
+                                            formatId = selected.formatId,
+                                            formatLabel = selected.label,
+                                            isAudioOnly = selected.isAudioOnly,
+                                            audioFormat = audioFormat,
+                                            sizeHintBytes = if (selected.formatId == DownloadManager.THUMBNAIL_FORMAT_ID) {
+                                                0L
+                                            } else {
+                                                selected.fileSizeBytes ?: 0L
+                                            }
+                                        )
+                                        onOpenDownloads()
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.CloudUpload,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "Upload to Google Drive (Cloud)",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
@@ -668,6 +729,19 @@ fun DetailsScreen(
                 }
             }
         }
+    }
+
+    cloudDialogMessage?.let { message ->
+        AlertDialog(
+            onDismissRequest = { cloudDialogMessage = null },
+            title = { Text("Cloud upload") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { cloudDialogMessage = null }) {
+                    Text("OK")
+                }
+            }
+        )
     }
 }
 

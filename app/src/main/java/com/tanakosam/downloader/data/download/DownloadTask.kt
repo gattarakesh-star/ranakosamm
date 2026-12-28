@@ -18,5 +18,11 @@ data class DownloadTask(
     val downloadedText: String = "",
     val outputPath: String? = null,
     val error: String? = null,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    // Cloud (GitHub Actions / Oracle worker) jobs keep these extra fields in prefs only.
+    val isCloud: Boolean = false,
+    val cloudJobId: String? = null,
+    val cloudRoute: String? = null,
+    val cloudMessage: String? = null,
+    val cloudSizeHint: Long = 0L
 )

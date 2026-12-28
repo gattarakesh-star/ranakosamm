@@ -2,6 +2,7 @@ package com.tanakosam.downloader.data.settings
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.tanakosam.downloader.BuildConfig
 
 class SettingsRepository(private val prefs: SharedPreferences) {
     private val KEY_THEME_DARK = "theme_dark"
@@ -10,6 +11,8 @@ class SettingsRepository(private val prefs: SharedPreferences) {
     private val KEY_MAX_CONCURRENT = "max_concurrent"
     private val KEY_DOWNLOAD_DIR = "download_dir"
     private val KEY_DOWNLOAD_ENGINE = "download_engine"
+    private val KEY_CLOUD_WORKER_URL = "cloud_worker_url"
+    private val KEY_CLOUD_API_KEY = "cloud_api_key"
 
     val isDarkTheme: Boolean
         get() = prefs.getBoolean(KEY_THEME_DARK, false)
@@ -41,6 +44,18 @@ class SettingsRepository(private val prefs: SharedPreferences) {
         get() = prefs.getString(KEY_DOWNLOAD_ENGINE, "aria2c")!!
 
     fun setDownloadEngine(value: String) = prefs.edit().putString(KEY_DOWNLOAD_ENGINE, value).apply()
+
+    /** Base URL of the cloud worker (Oracle VM), e.g. http://1.2.3.4:8080. Falls back to BuildConfig. */
+    val cloudWorkerUrl: String
+        get() = prefs.getString(KEY_CLOUD_WORKER_URL, null) ?: BuildConfig.CLOUD_WORKER_URL
+
+    fun setCloudWorkerUrl(value: String) = prefs.edit().putString(KEY_CLOUD_WORKER_URL, value).apply()
+
+    /** Shared invite key the worker expects in X-Api-Key. Falls back to BuildConfig. */
+    val cloudApiKey: String
+        get() = prefs.getString(KEY_CLOUD_API_KEY, null) ?: BuildConfig.CLOUD_API_KEY
+
+    fun setCloudApiKey(value: String) = prefs.edit().putString(KEY_CLOUD_API_KEY, value).apply()
 }
 
 fun SettingsRepository(context: Context): SettingsRepository =

@@ -1,0 +1,200 @@
+# Tana Kosam cloud upload worker
+
+The app can hand a download to the cloud instead of downloading it on the phone:
+
+1. The phone sends `POST /api/jobs` to the **worker** (one small JSON request):
+   the video link, title, chosen yt-dlp format args, estimated size, and the user's
+   rclone Google Drive token.
+2. The worker picks the route automatically:
+   - **GitHub** – thumbnails and files up to `GH_MAX_FILE_BYTES` (default 8 GiB):
+     the worker encrypts the Drive token and triggers `.github/workflows/cloud-download.yml`
+     via `workflow_dispatch`. Each job gets its own GitHub-hosted runner (many run in parallel).
+   - **Oracle** – big files (for example a 20 GB movie) or unknown size: the job goes into
+     the worker's local queue (`LOCAL_CONCURRENCY`, default 2) and runs on the VM.
+3. The runner / VM downloads with yt-dlp, merges with ffmpeg, uploads to
+   `gdrive:TanaKosam/<file>` with rclone, then cleans up its temporary files.
+4. The phone polls `GET /api/jobs/<id>` every 3 seconds (a few hundred bytes) and shows
+   progress. The video never passes through the phone.
+
+Users only sign in with Google Drive in the app (Settings → Google Drive). They never type a
+GitHub token or server address when the APK has the worker URL + invite key built in.
+
+## Files
+
+- `worker.py` – Oracle worker HTTP API (Python 3 standard library only).
+- `cloud_job.py` – one job: yt-dlp download/merge + rclone upload. Shared by the worker and
+  the GitHub Actions workflow.
+- `tanakosam-worker.service` – systemd unit example for the Oracle VM.
+- `../.github/workflows/cloud-download.yml` – GitHub Actions workflow.
+
+## One-time setup
+
+### 1. Encryption key pair for GitHub jobs
+
+On the VM (or any computer):
+
+```bash
+mkdir -p /opt/tanakosam
+openssl genrsa -out /opt/tanakosam/cloud_private.pem 2048
+openssl rsa -in /opt/tanakosam/cloud_private.pem -pubout -out /opt/tanakosam/cloud_public.pem
+chmod 600 /opt/tanakosam/cloud_private.pem
+```
+
+Add the **private** key as a GitHub repository secret named `CLOUD_PRIVATE_KEY`
+(Settings → Secrets and variables → Actions → New repository secret). Paste the whole file,
+including the `-----BEGIN/END PRIVATE KEY-----` lines. The public key stays on the VM
+(`GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem`).
+
+The worker generates a random AES-256 key + IV per job, encrypts the Drive token with
+AES-256-CBC, and encrypts `key:iv` with RSA-OAEP-SHA256 using the public key. Only the
+GitHub runner (which has the repository secret) can decrypt it. The token is passed in
+`workflow_dispatch` inputs and is visible only to people with write access to the repo.
+
+### 2. GitHub token for the worker
+
+Create a fine-grained personal access token limited to the `ranakosamm` repository with
+**Actions: read and write** (and metadata read). Put it in the worker environment as
+`GITHUB_TOKEN`. Also set `GITHUB_REPO=gattarakesh-star/ranakosamm`.
+
+> Note: free GitHub Actions on public repositories is unlimited. If the repository is ever
+> made private, the free minutes/billing limits apply. Each job installs ffmpeg/rclone/yt-dlp,
+> which takes about 30–60 seconds on top of the download/upload time.
+
+### 3. Oracle VM (Always Free ARM, Ubuntu 22.04/24.04)
+
+Open port 8080 (or put Caddy/Nginx with HTTPS in front; if you use HTTPS, set the app's
+Worker URL to `https://...`).
+
+```bash
+sudo apt-get update
+sudo apt-get install -y python3 ffmpeg rclone openssl aria2
+curl -fsSL -o /usr/local/bin/yt-dlp \
+  https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64
+sudo chmod +x /usr/local/bin/yt-dlp
+
+sudo mkdir -p /opt/tanakosam /var/tmp/tanakosam_worker
+sudo cp cloud/worker.py cloud/cloud_job.py /opt/tanakosam/
+sudo cp cloud/tanakosam-worker.service /etc/systemd/system/
+sudo nano /etc/systemd/system/tanakosam-worker.service   # set WORKER_API_KEY, GITHUB_TOKEN, etc.
+```
+
+`/etc/systemd/system/tanakosam-worker.service` (edit the `Environment=` lines):
+
+```ini
+[Unit]
+Description=Tana Kosam cloud worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/tanakosam
+Environment=WORKER_API_KEY=change-me-to-a-long-random-string
+Environment=PORT=8080
+Environment=GITHUB_TOKEN=github_pat_xxx
+Environment=GITHUB_REPO=gattarakesh-star/ranakosamm
+Environment=GH_WORKFLOW=cloud-download.yml
+Environment=GH_REF=main
+Environment=GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem
+Environment=GH_MAX_FILE_BYTES=8589934592
+Environment=LOCAL_CONCURRENCY=2
+Environment=REMOTE_DIR=gdrive:TanaKosam
+Environment=WORKER_WORK_DIR=/var/tmp/tanakosam_worker
+Environment=YTDLP_BIN=/usr/local/bin/yt-dlp
+Environment=RCLONE_BIN=/usr/bin/rclone
+# Optional: cookies file for sign-in-restricted sites (Netscape format)
+#Environment=COOKIES_FILE=/opt/tanakosam/cookies.txt
+ExecStart=/usr/bin/python3 /opt/tanakosam/worker.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tanakosam-worker
+curl http://127.0.0.1:8080/health
+# {"ok": true, "github": true, "local_concurrency": 2}
+```
+
+Oracle Cloud security list / NSG must allow TCP 8080 inbound for the app to reach it.
+HTTPS via a domain + Caddy is recommended if you have one; plain HTTP works because the
+Drive token is only sent over the connection to your worker (use HTTPS on public networks).
+
+### 4. Build the APK with the worker baked in
+
+```bash
+gradle :app:assembleRelease \
+  -Ptanakosam.cloudWorkerUrl=https://your-worker-host:8080 \
+  -Ptanakosam.cloudApiKey=change-me-to-a-long-random-string
+```
+
+Users then only install the APK, sign in with Google Drive (Settings → Google Drive), and tap
+**Upload to Google Drive (Cloud)** on the video details screen. Settings → Cloud upload still
+lets a user override the URL/key if needed.
+
+## API
+
+All `/api/jobs` calls need the header `X-Api-Key: <WORKER_API_KEY>`.
+
+`POST /api/jobs`
+
+```json
+{
+  "url": "https://www.youtube.com/watch?v=...",
+  "title": "Video title",
+  "thumbnail_url": "https://...",
+  "format_id": "merge:137+140",
+  "format_label": "1080p MP4",
+  "is_thumbnail": false,
+  "format_args": ["-f", "137+140/bestvideo*+bestaudio/best", "--merge-output-format", "mp4"],
+  "drive_token": {"access_token": "...", "refresh_token": "...", "expiry": "..."},
+  "size_hint_bytes": 52428800
+}
+```
+
+Response: `{"job_id": "ab12...", "route": "github" | "oracle"}`.
+
+`GET /api/jobs/<job_id>`
+
+```json
+{
+  "job_id": "ab12...",
+  "status": "queued | downloading | uploading | completed | failed",
+  "progress": 42.0,
+  "message": "Uploading to Google Drive",
+  "route": "github",
+  "remote_path": "gdrive:TanaKosam/Title.mp4"
+}
+```
+
+`GET /health` (no auth) returns `{"ok": true, "github": <bool>, "local_concurrency": <int>}`.
+
+## Routing and limits
+
+- Thumbnail jobs always go to GitHub when GitHub is configured.
+- `0 < size_hint_bytes <= GH_MAX_FILE_BYTES` → GitHub. Unknown size (0) or bigger than the
+  limit → Oracle queue.
+- If GitHub env vars are not configured, everything runs on the Oracle queue.
+- GitHub standard runners have ~14 GB free disk and a 6 hour job limit; the workflow timeout
+  is 350 minutes. Very large files (>8 GiB by default) stay on the VM.
+- The Oracle VM stores the temporary download + upload in `WORKER_WORK_DIR` and deletes it
+  after the job. Size the disk / `LOCAL_CONCURRENCY` accordingly (a 20 GB movie needs about
+  20 GB temp while downloading and another 20 GB only if a merge copy is made; plan ~40–60 GB
+  free for one 20 GB job).
+- Drive tokens stay in memory on the worker for local jobs and are wiped from the worker
+  after the job. GitHub runner copies are deleted when the runner is destroyed.
+- Job state is in memory on the worker; restarting the worker loses queued/running jobs
+  (the app reports "Cloud job was lost (worker restarted?)" after repeated 404s).
+
+## Security notes
+
+- Use a long random `WORKER_API_KEY`. Anyone with the key can submit jobs using tokens they
+  supply; they cannot read other users' tokens or files.
+- Use HTTPS (Caddy/Nginx or an Oracle load balancer) in front of the worker so tokens are
+  not sent in clear text over the internet.
+- The worker never stores Drive tokens on disk beyond the per-job `0600` rclone config in a
+  temporary directory that is deleted afterwards.

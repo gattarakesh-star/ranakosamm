@@ -1,0 +1,29 @@
+[Unit]
+Description=Tana Kosam cloud worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/tanakosam
+Environment=WORKER_API_KEY=change-me-to-a-long-random-string
+Environment=PORT=8080
+Environment=GITHUB_TOKEN=github_pat_xxx
+Environment=GITHUB_REPO=gattarakesh-star/ranakosamm
+Environment=GH_WORKFLOW=cloud-download.yml
+Environment=GH_REF=main
+Environment=GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem
+Environment=GH_MAX_FILE_BYTES=8589934592
+Environment=LOCAL_CONCURRENCY=2
+Environment=REMOTE_DIR=gdrive:TanaKosam
+Environment=WORKER_WORK_DIR=/var/tmp/tanakosam_worker
+Environment=YTDLP_BIN=/usr/local/bin/yt-dlp
+Environment=RCLONE_BIN=/usr/bin/rclone
+#Environment=COOKIES_FILE=/opt/tanakosam/cookies.txt
+ExecStart=/usr/bin/python3 /opt/tanakosam/worker.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

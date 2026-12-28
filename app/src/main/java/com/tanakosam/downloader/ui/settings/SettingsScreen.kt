@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Cookie
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.*
@@ -80,6 +81,8 @@ fun SettingsScreen(
     val driveStatus by DriveManager.status.collectAsState()
     val driveAuth by DriveManager.auth.collectAsState()
     var tokenInput by remember { mutableStateOf("") }
+    var cloudWorkerUrl by remember { mutableStateOf(settings.cloudWorkerUrl) }
+    var cloudApiKey by remember { mutableStateOf(settings.cloudApiKey) }
     val uriHandler = LocalUriHandler.current
 
     val scope = rememberCoroutineScope()
@@ -661,6 +664,66 @@ fun SettingsScreen(
                         Text("Disconnect Google Drive")
                     }
                 }
+            }
+
+            // CLOUD UPLOAD
+
+            SettingsSection(
+                title = "Cloud upload",
+                subtitle = "Download & upload to Google Drive from the cloud",
+                icon = Icons.Default.CloudQueue
+            ) {
+                Text(
+                    "Cloud upload sends only the link, your chosen format and your Google Drive sign-in to the cloud worker. " +
+                        "The file itself is downloaded and uploaded on the cloud, so the phone uses almost no data. " +
+                        "Small files use GitHub cloud runners in parallel; large files use the Oracle worker queue.",
+                    fontSize = 13.sp,
+                    color = colors.onSurfaceVariant,
+                    lineHeight = 19.sp
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = cloudWorkerUrl,
+                    onValueChange = {
+                        cloudWorkerUrl = it
+                        settings.setCloudWorkerUrl(it.trim())
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Worker URL") },
+                    placeholder = { Text("https://your-worker.example.com") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri
+                    ),
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = cloudApiKey,
+                    onValueChange = {
+                        cloudApiKey = it
+                        settings.setCloudApiKey(it.trim())
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Invite key") },
+                    placeholder = { Text("Shared worker key") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                Text(
+                    "You only need to connect Google Drive above. The worker URL and invite key come built in " +
+                        "with the app when the publisher sets them; leave them empty to use the built-in values.",
+                    fontSize = 11.sp,
+                    lineHeight = 17.sp,
+                    color = colors.onSurfaceVariant
+                )
             }
 
             // APP UPDATES

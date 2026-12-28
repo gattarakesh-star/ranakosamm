@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.db.AppDatabase
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.drive.DriveManager
@@ -31,6 +32,7 @@ class TanaKosamApp : Application() {
         settings = SettingsRepository(applicationContext)
         DownloadManager.init(applicationContext)
         DriveManager.init(applicationContext)
+        CloudManager.init(applicationContext)
         appScope.launch {
             DriveManager.refreshStatus()
         }

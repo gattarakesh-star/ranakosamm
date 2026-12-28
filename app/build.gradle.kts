@@ -14,8 +14,17 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 10
-        versionName = "1.9.0"
+        versionCode = 11
+        versionName = "1.10.0"
+
+        // Optional build-time defaults for cloud upload (Oracle worker). Example:
+        //   gradle assembleRelease -Ptanakosam.cloudWorkerUrl=https://your-vm:8080 -Ptanakosam.cloudApiKey=secret
+        val cloudWorkerUrl = (project.findProperty("tanakosam.cloudWorkerUrl") as String? ?: "")
+            .replace("\\", "\\\\").replace("\"", "\\\"")
+        val cloudApiKey = (project.findProperty("tanakosam.cloudApiKey") as String? ?: "")
+            .replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "CLOUD_WORKER_URL", "\"$cloudWorkerUrl\"")
+        buildConfigField("String", "CLOUD_API_KEY", "\"$cloudApiKey\"")
 
         ndk {
             // Standalone APK: bundle ARM64 only (this device/target)
