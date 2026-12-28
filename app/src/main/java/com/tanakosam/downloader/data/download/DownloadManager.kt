@@ -224,9 +224,19 @@ object DownloadManager {
                 "mp3" -> "mp3"
                 "m4a" -> "m4a"
                 "wav" -> "wav"
+                "opus" -> "opus"
                 else -> "mp3"
             }
-            request.addOption("-f", "bestaudio/best")
+            // Audio options carry the exact source stream:
+            //   audio:<id>      -> best audio converted to the preferred format
+            //   audioopus:<id>  -> original Opus stream, stream-copied to .opus (no re-encode)
+            val f = task.formatId
+            val selector = when {
+                f?.startsWith("audioopus:") == true -> f.removePrefix("audioopus:")
+                f?.startsWith("audio:") == true -> f.removePrefix("audio:")
+                else -> "bestaudio/best"
+            }
+            request.addOption("-f", selector)
             request.addOption("-x")
             request.addOption("--audio-format", fmt)
             request.addOption("--audio-quality", "0")
@@ -364,6 +374,8 @@ object DownloadManager {
             lower.endsWith(".mp3") -> "audio/mpeg"
             lower.endsWith(".m4a") -> "audio/mp4"
             lower.endsWith(".wav") -> "audio/wav"
+            lower.endsWith(".opus") -> "audio/ogg"
+            lower.endsWith(".ogg") -> "audio/ogg"
             lower.endsWith(".mp4") -> "video/mp4"
             lower.endsWith(".webm") -> "video/webm"
             lower.endsWith(".mkv") -> "video/x-matroska"

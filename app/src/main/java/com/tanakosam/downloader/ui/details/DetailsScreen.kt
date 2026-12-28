@@ -119,7 +119,11 @@ fun DetailsScreen(
                                 formatId = selected.formatId,
                                 formatLabel = selected.label,
                                 isAudioOnly = selected.isAudioOnly,
-                                audioFormat = if (selected.isAudioOnly) audioPref else null
+                                audioFormat = when {
+                                    !selected.isAudioOnly -> null
+                                    selected.formatId.startsWith("audioopus:") -> "opus"
+                                    else -> audioPref
+                                }
                             )
 
                             onOpenDownloads()
@@ -434,8 +438,8 @@ fun DetailsScreen(
                                 Spacer(Modifier.width(10.dp))
 
                                 Text(
-                                    "Videos are merged as a single MP4. Audio-only downloads are converted to " +
-                                        "${audioPref.uppercase()} (change in Settings).",
+                                    "Videos are saved as a single MP4 or WebM. Audio-only is converted to " +
+                                        "${audioPref.uppercase()} (change in Settings); the Opus option keeps original audio.",
                                     fontSize = 12.sp,
                                     color = colors.onSurfaceVariant,
                                     lineHeight = 18.sp

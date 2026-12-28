@@ -178,7 +178,7 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf("mp3", "m4a", "wav").forEach { format ->
+                    listOf("mp3", "m4a", "wav", "opus").forEach { format ->
 
                         val selected = audio.equals(
                             format,
