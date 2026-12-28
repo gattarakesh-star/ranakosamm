@@ -9,8 +9,8 @@ import androidx.navigation.navArgument
 import com.tanakosam.downloader.ui.home.HomeScreen
 import com.tanakosam.downloader.ui.details.DetailsScreen
 import com.tanakosam.downloader.ui.screens.DownloadsScreen
-import com.tanakosam.downloader.ui.screens.HistoryScreen
-import com.tanakosam.downloader.ui.screens.SettingsScreen
+import com.tanakosam.downloader.ui.history.HistoryScreen
+import com.tanakosam.downloader.ui.settings.SettingsScreen
 
 object Routes {
     const val HOME = "home"

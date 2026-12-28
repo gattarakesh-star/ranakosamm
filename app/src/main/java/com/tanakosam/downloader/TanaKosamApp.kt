@@ -1,9 +1,14 @@
 package com.tanakosam.downloader
 
 import android.app.Application
+import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
+import com.tanakosam.downloader.data.db.AppDatabase
+import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.engine.YtDlpEngineImpl
+import com.tanakosam.downloader.data.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -13,6 +18,8 @@ class TanaKosamApp : Application() {
 
     lateinit var engine: YtDlpEngine
         private set
+    lateinit var settings: SettingsRepository
+        private set
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -20,6 +27,8 @@ class TanaKosamApp : Application() {
         super.onCreate()
         instance = this
         engine = YtDlpEngineImpl(applicationContext)
+        settings = SettingsRepository(applicationContext)
+        DownloadManager.init(applicationContext)
         appScope.launch {
             val result = engine.initialize()
             result.onSuccess {

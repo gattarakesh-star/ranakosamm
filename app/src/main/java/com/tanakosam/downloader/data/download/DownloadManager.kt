@@ -2,11 +2,17 @@ package com.tanakosam.downloader.data.download
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
+import androidx.room.Room
 import com.tanakosam.downloader.TanaKosamApp
+import com.tanakosam.downloader.data.db.AppDatabase
+import com.tanakosam.downloader.data.db.DownloadEntity
+import com.tanakosam.downloader.data.download.service.DownloadService
 import com.tanakosam.downloader.data.engine.DownloadProgress
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CoroutineScope
@@ -14,7 +20,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -28,8 +37,70 @@ object DownloadManager {
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
 
-    // simple concurrency limit (settings later)
     private val semaphore = Semaphore(2)
+
+    private lateinit var db: AppDatabase
+    private var dbReady = false
+
+    val completed: Flow<List<DownloadTask>> = _tasks.map { it.filter { it.status == DownloadStatus.COMPLETED } }
+
+    fun init(context: Context) {
+        if (!::db.isInitialized) {
+            db = AppDatabase.getDatabase(context.applicationContext)
+        }
+        dbReady = true
+        // Recover interrupted tasks: any RUNNING/QUEUED from a previous run -> FAILED (user must retry)
+        scope.launch {
+            val entities = db.downloadDao().getAll().first()
+            val tasks = entities.map { e -> toTask(e) }
+            _tasks.value = tasks
+            val interrupted = tasks.filter { it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED }
+            interrupted.forEach { t ->
+                updateDb(t.id) { it.copy(status = DownloadStatus.FAILED, error = "Interrupted (app was closed). Tap Retry.") }
+            }
+        }
+    }
+
+    private fun toTask(e: DownloadEntity): DownloadTask =
+        DownloadTask(
+            id = e.id,
+            url = e.url,
+            title = e.title,
+            thumbnail = e.thumbnail,
+            formatId = e.formatId,
+            formatLabel = e.formatLabel,
+            isAudioOnly = e.isAudioOnly,
+            audioFormat = e.audioFormat,
+            status = DownloadStatus.valueOf(e.status),
+            progress = e.progress,
+            speed = e.speed,
+            eta = e.eta,
+            downloadedText = e.downloadedText.orEmpty(),
+            outputPath = e.outputPath,
+            error = e.error,
+            createdAt = e.createdAt
+        )
+
+    private fun toEntity(t: DownloadTask): DownloadEntity =
+        DownloadEntity(
+            id = t.id,
+            url = t.url,
+            title = t.title,
+            thumbnail = t.thumbnail,
+            formatId = t.formatId,
+            formatLabel = t.formatLabel,
+            isAudioOnly = t.isAudioOnly,
+            audioFormat = t.audioFormat,
+            status = t.status.name,
+            progress = t.progress,
+            speed = t.speed,
+            eta = t.eta,
+            downloadedText = t.downloadedText.takeIf { it.isNotBlank() },
+            outputPath = t.outputPath,
+            error = t.error,
+            createdAt = t.createdAt,
+            updatedAt = System.currentTimeMillis()
+        )
 
     fun enqueue(
         context: Context,
@@ -41,6 +112,7 @@ object DownloadManager {
         isAudioOnly: Boolean,
         audioFormat: String? = null
     ): DownloadTask {
+        if (!dbReady) init(context)
         val task = DownloadTask(
             id = UUID.randomUUID().toString(),
             url = url,
@@ -52,7 +124,16 @@ object DownloadManager {
             audioFormat = audioFormat
         )
         _tasks.update { listOf(task) + it }
+        scope.launch { db.downloadDao().insert(toEntity(task)) }
         scope.launch { runTask(context.applicationContext, task.id) }
+        // Keep downloads alive in background via foreground service
+        try {
+            context.applicationContext.startForegroundService(
+                Intent(context.applicationContext, DownloadService::class.java)
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start foreground service", e)
+        }
         return task
     }
 
@@ -67,7 +148,7 @@ object DownloadManager {
     fun retry(context: Context, taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
         if (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELED) {
-            update(taskId) { it.copy(status = DownloadStatus.QUEUED, progress = 0f, error = null, speed = "", eta = "") }
+            update(taskId) { it.copy(status = DownloadStatus.QUEUED, progress = 0f, error = null, speed = "", eta = "", outputPath = null) }
             scope.launch { runTask(context.applicationContext, taskId) }
         }
     }
@@ -120,6 +201,23 @@ object DownloadManager {
         }
     }
 
+    fun delete(context: Context, taskId: String) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        // Delete the file if it's a local path
+        task.outputPath?.let { path ->
+            if (path.startsWith("content://")) {
+                // content URI: try to delete via resolver
+                try {
+                    context.contentResolver.delete(Uri.parse(path), null, null)
+                } catch (_: Exception) { /* ignore */ }
+            } else {
+                runCatching { File(path).delete() }
+            }
+        }
+        _tasks.update { list -> list.filter { it.id != taskId } }
+        scope.launch { db.downloadDao().delete(toEntity(task)) }
+    }
+
     private fun buildFormatOptions(request: YoutubeDLRequest, task: DownloadTask) {
         if (task.isAudioOnly) {
             val fmt = when (task.audioFormat?.lowercase()) {
@@ -136,7 +234,6 @@ object DownloadManager {
             if (f.isNullOrBlank() || f == "best") {
                 request.addOption("-f", "bestvideo*+bestaudio/best")
             } else {
-                // try selected format; if it's video-only, pair with best audio
                 request.addOption("-f", "${f}+bestaudio/${f}/best")
             }
             request.addOption("--merge-output-format", "mp4")
@@ -159,8 +256,14 @@ object DownloadManager {
         _tasks.update { list -> list.map { if (it.id == taskId) block(it) else it } }
     }
 
+    private suspend fun updateDb(taskId: String, block: (DownloadTask) -> DownloadTask) {
+        val current = _tasks.value.find { it.id == taskId } ?: return
+        val updated = block(current)
+        _tasks.update { list -> list.map { if (it.id == taskId) updated else it } }
+        db.downloadDao().insert(toEntity(updated))
+    }
+
     private fun getOutputDir(context: Context, audio: Boolean): File {
-        // Temp/work dir in app-specific external storage; final copy goes to MediaStore.
         val base = context.getExternalFilesDir(if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES)
             ?: context.filesDir
         return File(base, "TanaKosam")

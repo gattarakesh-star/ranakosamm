@@ -9,6 +9,10 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import kotlin.io.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -18,6 +22,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     private val initMutex = Mutex()
     @Volatile private var initialized = false
+    private val cookiesFile: File = File(appContext.filesDir, "ytdlp_cookies.txt")
+    private val jsRuntimeFile: File = File(appContext.filesDir, "qjs")
 
     override fun isInitialized(): Boolean = initialized
 
@@ -31,13 +37,25 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         initMutex.withLock {
             if (initialized) return@withContext Result.success(Unit)
             runCatching {
+                extractAssetIfNeeded("qjs", jsRuntimeFile)
+                jsRuntimeFile.setReadable(true, false)
+                jsRuntimeFile.setExecutable(true, false)
                 YoutubeDL.getInstance().init(appContext)
                 FFmpeg.getInstance().init(appContext)
                 initialized = true
-                Log.i(TAG, "Engine initialized. yt-dlp=${version()}")
+                Log.i(TAG, "Engine initialized. yt-dlp=${version()}, js=${jsRuntimeFile.exists()}")
                 Unit
             }.onFailure {
                 Log.e(TAG, "Engine init failed", it)
+            }
+        }
+    }
+
+    private fun extractAssetIfNeeded(assetName: String, dest: File) {
+        if (dest.exists() && dest.length() > 0) return
+        appContext.assets.open(assetName).use { input ->
+            FileOutputStream(dest).use { output ->
+                input.copyTo(output)
             }
         }
     }
@@ -53,6 +71,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             request.addOption("--no-playlist")
             request.addOption("--no-warnings")
             request.addOption("--skip-download")
+            addCookies(request)
+            addJsRuntime(request)
             val info = YoutubeDL.getInstance().getInfo(request)
             mapToMeta(url, info)
         }.onFailure {
@@ -69,6 +89,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             if (!initialized) {
                 initialize().getOrThrow()
             }
+            addCookies(request)
+            addJsRuntime(request)
             val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
                 onProgress(
                     DownloadProgress(
@@ -92,6 +114,25 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             YoutubeDL.getInstance().destroyProcessById(processId)
             true
         }.getOrElse { false }
+    }
+
+    override fun setCookies(content: String): Result<Unit> = runCatching {
+        cookiesFile.bufferedWriter().use { it.write(content) }
+        Log.i(TAG, "Cookies saved to ${cookiesFile.absolutePath}")
+    }
+
+    override fun hasCookies(): Boolean = cookiesFile.exists() && cookiesFile.length() > 0
+
+    private fun addCookies(request: YoutubeDLRequest) {
+        if (hasCookies()) {
+            request.addOption("--cookies", cookiesFile.absolutePath)
+        }
+    }
+
+    private fun addJsRuntime(request: YoutubeDLRequest) {
+        if (jsRuntimeFile.exists() && jsRuntimeFile.length() > 0) {
+            request.addOption("--js-runtimes", "quickjs:${jsRuntimeFile.absolutePath}")
+        }
     }
 
     private fun mapToMeta(url: String, info: VideoInfo): VideoMeta {
