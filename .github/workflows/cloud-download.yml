@@ -1,0 +1,131 @@
+name: Cloud download
+run-name: "Cloud ${{ inputs.job_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Tana Kosam cloud job id"
+        required: true
+        type: string
+      url:
+        description: "Video / file URL"
+        required: true
+        type: string
+      title:
+        description: "Title"
+        required: false
+        type: string
+        default: ""
+      format_args_b64:
+        description: "Base64 JSON array of yt-dlp format args"
+        required: false
+        type: string
+        default: ""
+      is_thumbnail:
+        description: "Download only the thumbnail image"
+        required: false
+        type: string
+        default: "false"
+      thumbnail_url:
+        description: "Thumbnail URL (thumbnail mode)"
+        required: false
+        type: string
+        default: ""
+      enc_key:
+        description: "Encrypted AES key/IV"
+        required: true
+        type: string
+      enc_token:
+        description: "Encrypted Drive token JSON"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg rclone openssl python3
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/yt-dlp" \
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+          chmod +x "$HOME/.local/bin/yt-dlp"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          yt-dlp --version
+          rclone version | head -1
+
+      - name: Download and upload to Google Drive
+        env:
+          CLOUD_PRIVATE_KEY: ${{ secrets.CLOUD_PRIVATE_KEY }}
+          ENC_KEY: ${{ inputs.enc_key }}
+          ENC_TOKEN: ${{ inputs.enc_token }}
+          JOB_ID: ${{ inputs.job_id }}
+          JOB_URL: ${{ inputs.url }}
+          JOB_TITLE: ${{ inputs.title }}
+          FORMAT_ARGS_B64: ${{ inputs.format_args_b64 }}
+          IS_THUMBNAIL: ${{ inputs.is_thumbnail }}
+          THUMBNAIL_URL: ${{ inputs.thumbnail_url }}
+          RCLONE_CONFIG: ${{ github.workspace }}/out/rclone.conf
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          umask 077
+          if [ -z "${CLOUD_PRIVATE_KEY:-}" ]; then
+            echo "CLOUD_PRIVATE_KEY repository secret is missing" >&2
+            exit 1
+          fi
+          printf '%s' "$CLOUD_PRIVATE_KEY" > out/private.pem
+          printf '%s' "$ENC_KEY" | base64 -d > out/key.enc
+          openssl pkeyutl -decrypt -inkey out/private.pem \
+            -pkeyopt rsa_padding_mode:oaep \
+            -pkeyopt rsa_oaep_md:sha256 \
+            -pkeyopt rsa_mgf1_md:sha256 \
+            -in out/key.enc -out out/key.txt
+          KEYPAIR="$(cat out/key.txt)"
+          KEYHEX="${KEYPAIR%%:*}"
+          IVHEX="${KEYPAIR##*:}"
+          printf '%s' "$ENC_TOKEN" | base64 -d > out/token.enc
+          openssl enc -d -aes-256-cbc -K "$KEYHEX" -iv "$IVHEX" \
+            -in out/token.enc -out out/token.json
+          {
+            echo "[gdrive]"
+            echo "type = drive"
+            echo "scope = drive"
+            printf 'token = '
+            cat out/token.json
+            echo
+          } > out/rclone.conf
+          rm -f out/private.pem out/key.enc out/key.txt out/token.enc out/token.json
+
+          python3 - <<'PY'
+          import base64, json, os
+          raw = os.environ.get("FORMAT_ARGS_B64") or ""
+          args = json.loads(base64.b64decode(raw).decode("utf-8")) if raw else []
+          job = {
+              "job_id": os.environ.get("JOB_ID", ""),
+              "url": os.environ.get("JOB_URL", ""),
+              "title": os.environ.get("JOB_TITLE", ""),
+              "format_args": args,
+              "is_thumbnail": (os.environ.get("IS_THUMBNAIL", "false").lower() == "true"),
+              "thumbnail_url": os.environ.get("THUMBNAIL_URL", ""),
+              "remote_dir": "gdrive:TanaKosam",
+          }
+          with open("out/job.json", "w") as f:
+              json.dump(job, f)
+          PY
+
+          python3 cloud/cloud_job.py --job-json out/job.json
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf out
