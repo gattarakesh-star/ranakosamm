@@ -52,10 +52,12 @@ class DetailsViewModel : ViewModel() {
 
     private fun pickDefaultFormat(formats: List<FormatOption>): FormatOption? {
         if (formats.isEmpty()) return null
-        val bestCombined = formats.filter { !it.isAudioOnly && !it.isVideoOnly }
-            .sortedByDescending { it.height ?: 0 }
-            .firstOrNull()
-        return bestCombined ?: formats.firstOrNull()
+        val videos = formats.filter { !it.isAudioOnly }.sortedByDescending { it.height ?: 0 }
+        // Prefer the best video option up to 1080p (good quality without huge files),
+        // otherwise the highest available, otherwise audio-only.
+        return videos.firstOrNull { (it.height ?: 0) <= 1080 }
+            ?: videos.firstOrNull()
+            ?: formats.firstOrNull()
     }
 
     private fun friendlyError(e: Throwable): String {

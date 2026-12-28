@@ -19,5 +19,7 @@ data class FormatOption(
     val acodec: String?,
     val fileSizeBytes: Long?,
     val isAudioOnly: Boolean,
-    val isVideoOnly: Boolean
+    val isVideoOnly: Boolean,
+    /** True when fileSizeBytes is an estimate (from bitrate/duration or a converted audio size). */
+    val sizeIsEstimate: Boolean = false
 )

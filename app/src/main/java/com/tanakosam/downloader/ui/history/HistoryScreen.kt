@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -44,6 +45,8 @@ import androidx.compose.ui.unit.dp
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadTask
 import com.tanakosam.downloader.data.download.DownloadStatus
+import com.tanakosam.downloader.ui.common.formatBytes
+import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -98,6 +101,7 @@ private fun HistoryRow(
     context: android.content.Context,
     onDelete: () -> Unit
 ) {
+    val fileSize = remember(task.outputPath) { outputFileSizeBytes(context, task.outputPath) }
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -105,8 +109,11 @@ private fun HistoryRow(
         Column(Modifier.padding(16.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(task.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val size = task.downloadedText.takeIf { it.isNotBlank() } ?: "—"
-                Text(size, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    fileSize?.let { formatBytes(it) } ?: "—",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
             Spacer(Modifier.height(10.dp))
             Text("${task.formatLabel} • ${formatDate(task.createdAt)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

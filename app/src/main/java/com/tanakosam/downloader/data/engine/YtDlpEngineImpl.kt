@@ -173,70 +173,226 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     }
 
     private fun mapToMeta(url: String, info: VideoInfo): VideoMeta {
-        val formats = (info.formats ?: emptyList()).mapNotNull { f -> mapFormat(f) }
-            .distinctBy { it.formatId }
-            .sortedWith(
-                compareByDescending<FormatOption> { if (it.isAudioOnly) 0 else 1 }
-                    .thenByDescending { it.height ?: 0 }
-                    .thenByDescending { it.fileSizeBytes ?: 0L }
-            )
+        val durationSec = info.duration?.toLong()?.takeIf { it > 0 }
+        val formats = buildDownloadOptions(info.formats ?: emptyList(), durationSec)
         return VideoMeta(
             url = url,
             id = info.id,
             title = info.title?.takeIf { it.isNotBlank() } ?: "Untitled",
             thumbnail = info.thumbnail,
             uploader = info.uploader,
-            durationSeconds = info.duration?.toLong(),
+            durationSeconds = durationSec,
             formats = formats
         )
     }
 
-    private fun mapFormat(f: VideoFormat): FormatOption? {
-        val formatId = f.formatId ?: return null
-        val acodec = f.acodec?.takeIf { it != "none" }
-        val vcodec = f.vcodec?.takeIf { it != "none" }
-        val isAudioOnly = vcodec == null && acodec != null
-        val isVideoOnly = vcodec != null && acodec == null
-        val height = f.height
-        val ext = f.ext
-        val size = f.fileSize ?: f.fileSizeApproximate
-        val label = buildLabel(height, ext, isAudioOnly, isVideoOnly, f.formatNote, acodec, vcodec)
-        return FormatOption(
-            formatId = formatId,
-            label = label,
-            ext = ext,
-            height = height,
-            vcodec = vcodec,
-            acodec = acodec,
-            fileSizeBytes = size?.toLong(),
-            isAudioOnly = isAudioOnly,
-            isVideoOnly = isVideoOnly
-        )
+    /**
+     * Turns yt-dlp's raw formats into ready-to-download options:
+     *  - one video option per resolution, always containing both video and audio (a single
+     *    combined format, or an explicit video + audio merge pair)
+     *  - one audio-only option (converted to the preferred audio format at download time)
+     * fileSizeBytes is the size of the final file (actual, or estimated from bitrate/duration).
+     */
+    private fun buildDownloadOptions(raw: List<VideoFormat>, durationSec: Long?): List<FormatOption> {
+        val usable = raw.filter { !it.formatId.isNullOrBlank() }
+        val audioOnly = usable.filter { isAudioOnlyFormat(it) }
+        val combined = usable.filter { isCombinedFormat(it) }
+        val videoOnly = usable.filter { isVideoOnlyFormat(it) }
+        val bestAudio = pickBestAudio(audioOnly)
+
+        val heights = (combined + videoOnly)
+            .mapNotNull { heightOf(it) }
+            .distinct()
+            .sortedDescending()
+
+        val options = mutableListOf<FormatOption>()
+        for (height in heights) {
+            val bestVideo = pickBestVideo(videoOnly.filter { heightOf(it) == height })
+            val bestCombined = pickBestVideo(combined.filter { heightOf(it) == height })
+
+            if (bestVideo != null && bestAudio != null) {
+                val (size, estimated) = mergedSize(bestVideo, bestAudio, durationSec)
+                options += FormatOption(
+                    formatId = "merge:${bestVideo.formatId}+${bestAudio.formatId}",
+                    label = "${height}p • MP4 • Video + Audio",
+                    ext = "mp4",
+                    height = height,
+                    vcodec = bestVideo.vcodec,
+                    acodec = bestAudio.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = estimated
+                )
+            } else if (bestCombined != null) {
+                val (size, estimated) = rawSize(bestCombined, durationSec)
+                options += FormatOption(
+                    formatId = "single:${bestCombined.formatId}",
+                    label = "${height}p • ${containerLabel(bestCombined.ext)} • Video + Audio",
+                    ext = bestCombined.ext,
+                    height = height,
+                    vcodec = bestCombined.vcodec,
+                    acodec = bestCombined.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = estimated
+                )
+            }
+        }
+
+        // Sites that do not report a height: fall back to the best combined or video + audio pair.
+        if (options.isEmpty()) {
+            val bestCombined = pickBestVideo(combined)
+            if (bestCombined != null) {
+                val (size, estimated) = rawSize(bestCombined, durationSec)
+                options += FormatOption(
+                    formatId = "single:${bestCombined.formatId}",
+                    label = "Best quality • ${containerLabel(bestCombined.ext)} • Video + Audio",
+                    ext = bestCombined.ext,
+                    height = bestCombined.height?.takeIf { it > 0 },
+                    vcodec = bestCombined.vcodec,
+                    acodec = bestCombined.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = estimated
+                )
+            } else {
+                val bestVideo = pickBestVideo(videoOnly)
+                if (bestVideo != null && bestAudio != null) {
+                    val (size, estimated) = mergedSize(bestVideo, bestAudio, durationSec)
+                    options += FormatOption(
+                        formatId = "merge:${bestVideo.formatId}+${bestAudio.formatId}",
+                        label = "Best quality • MP4 • Video + Audio",
+                        ext = "mp4",
+                        height = bestVideo.height?.takeIf { it > 0 },
+                        vcodec = bestVideo.vcodec,
+                        acodec = bestAudio.acodec,
+                        fileSizeBytes = size,
+                        isAudioOnly = false,
+                        isVideoOnly = false,
+                        sizeIsEstimate = estimated
+                    )
+                }
+            }
+        }
+
+        if (bestAudio != null) {
+            val (size, _) = rawSize(bestAudio, durationSec)
+            options += FormatOption(
+                formatId = "audio:${bestAudio.formatId}",
+                label = "Audio only",
+                ext = null,
+                height = null,
+                vcodec = null,
+                acodec = bestAudio.acodec,
+                fileSizeBytes = size,
+                isAudioOnly = true,
+                isVideoOnly = false,
+                sizeIsEstimate = true // converting to mp3/m4a changes the size slightly
+            )
+        } else if (options.isEmpty()) {
+            options += FormatOption(
+                formatId = "best",
+                label = "Best available • Video + Audio",
+                ext = null,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = true
+            )
+        }
+        return options
     }
 
-    private fun buildLabel(
-        height: Int?,
-        ext: String?,
-        isAudioOnly: Boolean,
-        isVideoOnly: Boolean,
-        note: String?,
-        acodec: String?,
-        vcodec: String?
-    ): String {
-        val quality = when {
-            isAudioOnly -> "Audio only"
-            height != null -> "${height}p"
-            !note.isNullOrBlank() -> note
-            else -> "Unknown quality"
+    private fun codecValue(codec: String?): String? =
+        codec?.takeIf { it.isNotBlank() && it != "none" }
+
+    private fun isAudioOnlyFormat(f: VideoFormat): Boolean =
+        codecValue(f.vcodec) == null && codecValue(f.acodec) != null
+
+    private fun isCombinedFormat(f: VideoFormat): Boolean =
+        codecValue(f.vcodec) != null && codecValue(f.acodec) != null
+
+    private fun isVideoOnlyFormat(f: VideoFormat): Boolean =
+        codecValue(f.vcodec) != null && codecValue(f.acodec) == null
+
+    private fun heightOf(f: VideoFormat): Int? = f.height.takeIf { it > 0 }
+
+    private fun containerLabel(ext: String?): String =
+        ext?.uppercase()?.takeIf { it.isNotBlank() } ?: "MP4"
+
+    /**
+     * Prefers direct (non-HLS) streams (faster and report real file sizes), then H.264/MP4
+     * for playback compatibility, then the highest bitrate.
+     */
+    private fun pickBestVideo(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.maxWithOrNull(
+            compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { containerScore(it.ext) }
+                .thenBy { codecScore(it.vcodec) }
+                .thenBy { it.tbr }
+                .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+        )
+
+    private fun containerScore(ext: String?): Int = when (ext?.lowercase()) {
+        "mp4" -> 3
+        "webm" -> 2
+        "mov" -> 1
+        else -> 0
+    }
+
+    private fun codecScore(vcodec: String?): Int {
+        val v = vcodec.orEmpty().lowercase()
+        return when {
+            v.startsWith("avc") || v.startsWith("h264") -> 4
+            v.startsWith("hev") || v.startsWith("hvc") || v.startsWith("h265") -> 3
+            v.startsWith("vp9") || v.startsWith("vp09") -> 2
+            v.startsWith("av01") || v.startsWith("av1") -> 1
+            else -> 0
         }
-        val parts = mutableListOf(quality)
-        if (!ext.isNullOrBlank()) parts += ext.uppercase()
-        when {
-            isAudioOnly && !acodec.isNullOrBlank() -> parts += acodec
-            isVideoOnly -> parts += "video only"
-            !vcodec.isNullOrBlank() && !acodec.isNullOrBlank() -> parts += "video+audio"
+    }
+
+    /** Prefers direct m4a/AAC audio (merges cleanly into MP4), then highest bitrate. */
+    private fun pickBestAudio(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.maxWithOrNull(
+            compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { if (it.ext?.lowercase() == "m4a") 1 else 0 }
+                .thenBy { if (it.tbr > 0) it.tbr else it.abr }
+                .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+        )
+
+    private fun rawSize(f: VideoFormat, durationSec: Long?): Pair<Long?, Boolean> {
+        if (f.fileSize > 0L) return f.fileSize to false
+        if (f.fileSizeApproximate > 0L) return f.fileSizeApproximate to true
+        val kbps = when {
+            f.tbr > 0 -> f.tbr
+            f.abr > 0 -> f.abr
+            else -> 0
         }
-        return parts.joinToString(" • ")
+        if (kbps > 0 && durationSec != null && durationSec > 0) {
+            return (kbps.toLong() * 1000L / 8L * durationSec) to true
+        }
+        return null to true
+    }
+
+    private fun mergedSize(video: VideoFormat, audio: VideoFormat, durationSec: Long?): Pair<Long?, Boolean> {
+        if (video.fileSize > 0L && audio.fileSize > 0L) {
+            return (video.fileSize + audio.fileSize) to false
+        }
+        val v = rawSize(video, durationSec).first
+        val a = rawSize(audio, durationSec).first
+        if (v != null && a != null) return (v + a) to true
+        val totalKbps = (if (video.tbr > 0) video.tbr else 0) +
+            (if (audio.tbr > 0) audio.tbr else audio.abr)
+        if (totalKbps > 0 && durationSec != null && durationSec > 0) {
+            return (totalKbps.toLong() * 1000L / 8L * durationSec) to true
+        }
+        return null to true
     }
 
     private fun formatEta(seconds: Long): String {

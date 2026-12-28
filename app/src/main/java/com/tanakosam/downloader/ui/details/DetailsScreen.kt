@@ -48,8 +48,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.domain.model.VideoMeta
+import com.tanakosam.downloader.ui.common.formatBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,9 +110,9 @@ fun DetailsScreen(
                     item { Spacer(Modifier.height(4.dp)) }
                     item { MetaHeader(meta) }
                     item {
-                        Text("Choose format / quality", style = MaterialTheme.typography.titleMedium)
+                        Text("Choose quality", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Only formats reported by yt-dlp for this link are shown.",
+                            "Every video option includes video + audio in one file. Sizes are for the final file.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -125,6 +127,7 @@ fun DetailsScreen(
                     item {
                         Spacer(Modifier.height(4.dp))
                         val context = androidx.compose.ui.platform.LocalContext.current
+                        val audioPref = TanaKosamApp.instance.settings.defaultAudioFormat
                         Button(
                             onClick = {
                                 val selected = meta.formats.firstOrNull { it.formatId == state.selectedFormatId }
@@ -137,7 +140,7 @@ fun DetailsScreen(
                                         formatId = selected.formatId,
                                         formatLabel = selected.label,
                                         isAudioOnly = selected.isAudioOnly,
-                                        audioFormat = if (selected.isAudioOnly) "mp3" else null
+                                        audioFormat = if (selected.isAudioOnly) audioPref else null
                                     )
                                     onOpenDownloads()
                                 }
@@ -152,7 +155,8 @@ fun DetailsScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "Video downloads are saved as MP4 (merged). Audio-only selections are saved as MP3.",
+                            "Video downloads are saved as a single MP4 with video + audio merged together. " +
+                                "Audio-only downloads are converted to ${audioPref.uppercase()} (change in Settings).",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -206,8 +210,17 @@ private fun FormatRow(format: FormatOption, selected: Boolean, onClick: () -> Un
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(format.label, style = MaterialTheme.typography.bodyLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
-                val size = format.fileSizeBytes?.let { formatBytes(it) } ?: "Size unknown"
-                Text(size, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val bytes = format.fileSizeBytes
+                val sizeText = if (bytes != null && bytes > 0) {
+                    if (format.sizeIsEstimate) "≈ ${formatBytes(bytes)} (estimated)" else formatBytes(bytes)
+                } else {
+                    "Size unknown"
+                }
+                Text(
+                    "Size: $sizeText",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -218,17 +231,4 @@ private fun formatDuration(seconds: Long): String {
     val m = (seconds % 3600) / 60
     val s = seconds % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0) return "Size unknown"
-    val kb = 1024.0
-    val mb = kb * 1024
-    val gb = mb * 1024
-    return when {
-        bytes >= gb -> "%.2f GB".format(bytes / gb)
-        bytes >= mb -> "%.1f MB".format(bytes / mb)
-        bytes >= kb -> "%.0f KB".format(bytes / kb)
-        else -> "$bytes B"
-    }
 }

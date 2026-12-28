@@ -34,6 +34,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +42,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadStatus
+import com.tanakosam.downloader.ui.common.formatBytes
+import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -105,6 +108,13 @@ fun DownloadsScreen(onBack: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(tasks, key = { it.id }) { task ->
+                    val outputSize = remember(task.outputPath, task.status) {
+                        if (task.status == DownloadStatus.COMPLETED) {
+                            outputFileSizeBytes(context, task.outputPath)
+                        } else {
+                            null
+                        }
+                    }
                     Card(
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -124,7 +134,11 @@ fun DownloadsScreen(onBack: () -> Unit) {
                             val statusLine = when (task.status) {
                                 DownloadStatus.QUEUED -> "Queued"
                                 DownloadStatus.RUNNING -> "${task.progress.toInt()}% • ${task.speed.ifBlank { "downloading" }} • ETA ${task.eta.ifBlank { "--" }}"
-                                DownloadStatus.COMPLETED -> "Completed"
+                                DownloadStatus.COMPLETED -> if (outputSize != null && outputSize > 0) {
+                                    "Completed • ${formatBytes(outputSize)}"
+                                } else {
+                                    "Completed"
+                                }
                                 DownloadStatus.FAILED -> "Failed: ${task.error.orEmpty()}"
                                 DownloadStatus.CANCELED -> "Canceled"
                                 DownloadStatus.PAUSED -> "Paused"
