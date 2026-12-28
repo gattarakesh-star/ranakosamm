@@ -5,6 +5,7 @@ import android.util.Log
 import com.tanakosam.downloader.data.settings.SettingsRepository
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.domain.model.VideoMeta
+import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -29,6 +30,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     private val initMutex = Mutex()
     @Volatile private var initialized = false
+    @Volatile private var aria2cReady = false
     private val cookiesFile: File = File(appContext.filesDir, "ytdlp_cookies.txt")
     private val versionMarkerFile: File = File(appContext.filesDir, "ytdlp_version.txt")
     private val installedYtDlpFile: File = File(
@@ -51,6 +53,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     override fun isInitialized(): Boolean = initialized
 
+    override fun isAria2cAvailable(): Boolean = aria2cReady
+
     override fun version(): String? = runCatching {
         versionMarkerFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
     }.getOrNull()
@@ -62,11 +66,18 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 YoutubeDL.getInstance().init(appContext)
                 installBundledYtDlpIfNeeded()
                 FFmpeg.getInstance().init(appContext)
+                runCatching { Aria2c.getInstance().init(appContext) }
+                    .onSuccess { aria2cReady = true }
+                    .onFailure {
+                        aria2cReady = false
+                        Log.w(TAG, "aria2c init failed; built-in downloader will be used", it)
+                    }
                 initialized = true
                 Log.i(
                     TAG,
                     "Engine initialized. yt-dlp=${version()} (${installedYtDlpFile.length()} bytes), " +
-                        "js=${jsRuntimeFile.absolutePath} exists=${jsRuntimeFile.exists()}"
+                        "js=${jsRuntimeFile.absolutePath} exists=${jsRuntimeFile.exists()}, " +
+                        "aria2c=$aria2cReady"
                 )
                 Unit
             }.onFailure {
@@ -236,12 +247,17 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             addCookies(request)
             addJsRuntime(request)
             val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                val text = line ?: ""
+                // aria2c summary lines carry their own ETA ("ETA:9s" / "ETA:1m20s");
+                // the library's ETA parser does not always understand them, so prefer ours.
+                val eta = extractAria2cEta(text)
+                    ?: if (etaInSeconds > 0) formatEta(etaInSeconds) else ""
                 onProgress(
                     DownloadProgress(
                         percent = progress,
-                        eta = if (etaInSeconds > 0) formatEta(etaInSeconds) else "",
-                        line = line ?: "",
-                        speed = extractSpeed(line ?: "")
+                        eta = eta,
+                        line = text,
+                        speed = extractSpeed(text)
                     )
                 )
             }
@@ -1138,8 +1154,26 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     }
 
     private fun extractSpeed(line: String): String {
-        val m = Regex("(\\d+\\.?\\d*\\s*[KMG]i?B/s)").find(line)
-        return m?.groupValues?.getOrNull(1).orEmpty()
+        // Built-in yt-dlp progress: "[download]  10.3% of 614.43KiB at 990.35KiB/s ETA 00:00"
+        Regex("(\\d+\\.?\\d*\\s*[KMGT]i?B/s)").find(line)?.let {
+            return it.groupValues.getOrNull(1).orEmpty().trim()
+        }
+        // aria2c summary: "[#e32f1e 96KiB/614KiB(15%) CN:1 DL:52KiB ETA:9s]"
+        Regex("DL:([0-9.]+\\s*[KMGT]?i?B)").find(line)?.let {
+            return it.groupValues.getOrNull(1).orEmpty().trim() + "/s"
+        }
+        return ""
+    }
+
+    /** Extracts "ETA:9s" / "ETA:1m20s" from an aria2c progress line as mm:ss. */
+    private fun extractAria2cEta(line: String): String? {
+        val m = Regex("ETA:(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?").find(line) ?: return null
+        val h = m.groupValues[1].toLongOrNull() ?: 0L
+        val min = m.groupValues[2].toLongOrNull() ?: 0L
+        val s = m.groupValues[3].toLongOrNull() ?: 0L
+        val total = h * 3600 + min * 60 + s
+        if (total <= 0) return null
+        return formatEta(total)
     }
 
     companion object {

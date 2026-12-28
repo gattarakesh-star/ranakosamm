@@ -9,6 +9,7 @@ class SettingsRepository(private val prefs: SharedPreferences) {
     private val KEY_DEFAULT_AUDIO_FORMAT = "default_audio_format"
     private val KEY_MAX_CONCURRENT = "max_concurrent"
     private val KEY_DOWNLOAD_DIR = "download_dir"
+    private val KEY_DOWNLOAD_ENGINE = "download_engine"
 
     val isDarkTheme: Boolean
         get() = prefs.getBoolean(KEY_THEME_DARK, false)
@@ -34,6 +35,12 @@ class SettingsRepository(private val prefs: SharedPreferences) {
         get() = prefs.getString(KEY_DOWNLOAD_DIR, null)
 
     fun setDownloadDir(value: String?) = prefs.edit().putString(KEY_DOWNLOAD_DIR, value).apply()
+
+    /** "aria2c" (default, fast multi-connection) or "native" (built-in yt-dlp downloader). */
+    val downloadEngine: String
+        get() = prefs.getString(KEY_DOWNLOAD_ENGINE, "aria2c")!!
+
+    fun setDownloadEngine(value: String) = prefs.edit().putString(KEY_DOWNLOAD_ENGINE, value).apply()
 }
 
 fun SettingsRepository(context: Context): SettingsRepository =

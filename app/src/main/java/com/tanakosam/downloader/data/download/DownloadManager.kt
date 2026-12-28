@@ -28,11 +28,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 import java.util.UUID
 
 object DownloadManager {
     private const val TAG = "DownloadManager"
+    const val THUMBNAIL_FORMAT_ID = "thumbnail"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -159,6 +164,11 @@ object DownloadManager {
             if (current.status == DownloadStatus.CANCELED) return@withPermit
             update(taskId) { it.copy(status = DownloadStatus.RUNNING, error = null) }
 
+            if (current.formatId == THUMBNAIL_FORMAT_ID) {
+                runThumbnailDownload(context, taskId, current)
+                return@withPermit
+            }
+
             val engine = TanaKosamApp.instance.engine
             val safeTitle = sanitizeFileName(current.title).ifBlank { "video_${System.currentTimeMillis()}" }
             val outDir = getOutputDir(context, current.isAudioOnly)
@@ -174,6 +184,18 @@ object DownloadManager {
             request.addOption("--embed-thumbnail")
             request.addOption("--embed-metadata")
             request.addOption("--print", "after_move:filepath")
+            // "--print" implies quiet mode, which hides all download progress lines unless
+            // "--progress" is also passed. Without it the UI stays at 0% until completion.
+            request.addOption("--progress")
+            val preferAria2c = TanaKosamApp.instance.settings.downloadEngine == "aria2c" &&
+                engine.isAria2cAvailable()
+            if (preferAria2c) {
+                // youtubedl-android's bundled aria2c (16 connections); yt-dlp falls back to the
+                // built-in downloader automatically for HLS/DASH streams aria2c cannot handle.
+                request.addOption("--downloader", "libaria2c.so")
+            } else {
+                request.addOption("--concurrent-fragments", "8")
+            }
 
             val result = engine.download(request, taskId) { p -> onProgress(taskId, p) }
             result.fold(
@@ -185,7 +207,9 @@ object DownloadManager {
                             status = DownloadStatus.COMPLETED,
                             progress = 100f,
                             outputPath = publicPath,
-                            error = null
+                            error = null,
+                            speed = "",
+                            eta = ""
                         )
                     }
                 },
@@ -321,6 +345,185 @@ object DownloadManager {
         db.downloadDao().insert(toEntity(updated))
     }
 
+    // ---- Thumbnail-only downloads ------------------------------------------
+
+    private suspend fun runThumbnailDownload(context: Context, taskId: String, task: DownloadTask) {
+        val thumbUrl = task.thumbnail
+        if (thumbUrl.isNullOrBlank()) {
+            update(taskId) {
+                it.copy(status = DownloadStatus.FAILED, error = "No thumbnail available for this video.")
+            }
+            return
+        }
+        val result = withContext(Dispatchers.IO) {
+            runCatching { fetchThumbnail(context, taskId, task.title, thumbUrl) }
+        }
+        result.fold(
+            onSuccess = { path ->
+                update(taskId) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        progress = 100f,
+                        outputPath = path,
+                        error = null,
+                        speed = "",
+                        eta = ""
+                    )
+                }
+            },
+            onFailure = { e ->
+                val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
+                if (!canceled) {
+                    update(taskId) {
+                        it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
+                    }
+                }
+            }
+        )
+    }
+
+    private fun fetchThumbnail(context: Context, taskId: String, title: String, urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15000
+            readTimeout = 30000
+            instanceFollowRedirects = true
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+            )
+            setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw RuntimeException("HTTP Error $code")
+            val contentType = conn.contentType.orEmpty().lowercase(Locale.US)
+            val total = conn.contentLengthLong
+            val tmpDir = File(context.cacheDir, "thumbnails").apply { mkdirs() }
+            val tmp = File(tmpDir, "thumb_${taskId}.part")
+            try {
+                conn.inputStream.use { input ->
+                    tmp.outputStream().use { out ->
+                        val buf = ByteArray(32 * 1024)
+                        var done = 0L
+                        var lastPct = -1
+                        var lastTime = 0L
+                        var lastBytes = 0L
+                        while (true) {
+                            if (_tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED) {
+                                throw RuntimeException("Canceled")
+                            }
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val nowMs = System.currentTimeMillis()
+                            if (total > 0L) {
+                                val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                                if (pct != lastPct || nowMs - lastTime > 400L) {
+                                    val speedBps = if (lastTime > 0L && nowMs > lastTime) {
+                                        (done - lastBytes).toDouble() * 1000.0 / (nowMs - lastTime)
+                                    } else 0.0
+                                    lastPct = pct
+                                    lastTime = nowMs
+                                    lastBytes = done
+                                    update(taskId) { t ->
+                                        if (t.status == DownloadStatus.CANCELED) t
+                                        else t.copy(
+                                            status = DownloadStatus.RUNNING,
+                                            progress = pct.toFloat(),
+                                            speed = if (speedBps > 0) formatSpeed(speedBps) else t.speed,
+                                            eta = if (speedBps > 0) formatEta(((total - done) / speedBps).toLong().coerceAtLeast(0)) else t.eta
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runCatching { tmp.delete() }
+                throw e
+            }
+            val path = urlStr.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+            val ext = when {
+                contentType.contains("png") || path.endsWith(".png") -> "png"
+                contentType.contains("webp") || path.endsWith(".webp") -> "webp"
+                else -> "jpg"
+            }
+            val safeTitle = sanitizeFileName(title).ifBlank { "thumbnail" }
+            val appDir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir,
+                "TanaKosam"
+            ).apply { mkdirs() }
+            val staged = uniqueFile(appDir, "${safeTitle}_thumbnail.$ext")
+            if (!tmp.renameTo(staged)) {
+                tmp.copyTo(staged, overwrite = true)
+                tmp.delete()
+            }
+            return moveImageToPublicIfNeeded(context, staged.absolutePath)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun formatSpeed(bytesPerSec: Double): String {
+        return when {
+            bytesPerSec >= 1024 * 1024 -> String.format(Locale.US, "%.2f MiB/s", bytesPerSec / (1024 * 1024))
+            bytesPerSec >= 1024 -> String.format(Locale.US, "%.1f KiB/s", bytesPerSec / 1024)
+            else -> String.format(Locale.US, "%.0f B/s", bytesPerSec)
+        }
+    }
+
+    private fun formatEta(seconds: Long): String {
+        val h = seconds / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+    }
+
+    private fun moveImageToPublicIfNeeded(context: Context, sourcePath: String): String {
+        val src = File(sourcePath)
+        if (!src.exists()) return sourcePath
+        val lower = src.name.lowercase(Locale.US)
+        val mime = when {
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
+            else -> "image/jpeg"
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, src.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/TanaKosam")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(collection, values) ?: return sourcePath
+                resolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { input -> input.copyTo(out) }
+                } ?: return sourcePath
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                runCatching { src.delete() }
+                uri.toString()
+            } else {
+                val publicBase = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                val destDir = File(publicBase, "TanaKosam")
+                if (!destDir.exists()) destDir.mkdirs()
+                val dest = uniqueFile(destDir, src.name)
+                src.copyTo(dest, overwrite = false)
+                runCatching { src.delete() }
+                dest.absolutePath
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaStore image move failed, keeping app path", e)
+            sourcePath
+        }
+    }
+
     private fun getOutputDir(context: Context, audio: Boolean): File {
         val base = context.getExternalFilesDir(if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES)
             ?: context.filesDir
@@ -409,6 +612,9 @@ object DownloadManager {
             lower.endsWith(".mp4") -> "video/mp4"
             lower.endsWith(".webm") -> "video/webm"
             lower.endsWith(".mkv") -> "video/x-matroska"
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+            lower.endsWith(".png") -> "image/png"
+            lower.endsWith(".webp") -> "image/webp"
             audioOnly -> "audio/mpeg"
             else -> "video/mp4"
         }

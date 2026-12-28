@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.tanakosam.downloader.data.db.AppDatabase
 import com.tanakosam.downloader.data.download.DownloadManager
+import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.engine.YtDlpEngineImpl
 import com.tanakosam.downloader.data.settings.SettingsRepository
@@ -29,6 +30,10 @@ class TanaKosamApp : Application() {
         engine = YtDlpEngineImpl(applicationContext)
         settings = SettingsRepository(applicationContext)
         DownloadManager.init(applicationContext)
+        DriveManager.init(applicationContext)
+        appScope.launch {
+            DriveManager.refreshStatus()
+        }
         appScope.launch {
             val result = engine.initialize()
             result.onSuccess {

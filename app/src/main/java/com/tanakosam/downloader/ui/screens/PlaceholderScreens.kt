@@ -12,6 +12,8 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,6 +25,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadStatus
+import com.tanakosam.downloader.data.drive.DriveManager
+import com.tanakosam.downloader.data.drive.DriveUploadState
+import com.tanakosam.downloader.data.drive.UploadStatus
 import com.tanakosam.downloader.ui.common.formatBytes
 import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 
@@ -31,6 +36,7 @@ import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 fun DownloadsScreen(onBack: () -> Unit) {
 
     val tasks by DownloadManager.tasks.collectAsState()
+    val uploads by DriveManager.uploads.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
 
@@ -159,6 +165,12 @@ fun DownloadsScreen(onBack: () -> Unit) {
                         },
                         onRetry = {
                             DownloadManager.retry(context, task.id)
+                        },
+                        uploadState = uploads[task.id],
+                        onUploadToDrive = {
+                            task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
+                                DriveManager.upload(task.id, path)
+                            }
                         }
                     )
                 }
@@ -179,7 +191,9 @@ private fun DownloadTaskCard(
     outputPath: String?,
     outputSize: Long?,
     onCancel: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    uploadState: DriveUploadState? = null,
+    onUploadToDrive: () -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
 
@@ -315,6 +329,118 @@ private fun DownloadTaskCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+
+                Spacer(Modifier.height(10.dp))
+
+                Divider(color = colors.outlineVariant)
+
+                when (uploadState?.status) {
+                    UploadStatus.UPLOADING -> {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Uploading to Drive",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${uploadState.progress.toInt()}%",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.primary
+                            )
+                        }
+                        Spacer(Modifier.height(7.dp))
+                        LinearProgressIndicator(
+                            progress = (uploadState.progress / 100f).coerceIn(0f, 1f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(7.dp),
+                            color = colors.primary,
+                            trackColor = colors.surfaceVariant
+                        )
+                    }
+
+                    UploadStatus.UPLOADED -> {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.CloudDone,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Uploaded to Google Drive",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.primary
+                            )
+                        }
+                        uploadState.remotePath?.takeIf { it.isNotBlank() }?.let { remote ->
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                remote,
+                                fontSize = 11.sp,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    UploadStatus.FAILED -> {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Upload failed: ${uploadState.error.orEmpty()}",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = colors.error,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = onUploadToDrive) {
+                                Icon(
+                                    Icons.Default.CloudUpload,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("Retry upload")
+                            }
+                        }
+                    }
+
+                    null -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = onUploadToDrive) {
+                                Icon(
+                                    Icons.Default.CloudUpload,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("Upload to Drive")
+                            }
+                        }
+                    }
+                }
             }
 
             if (isActive ||

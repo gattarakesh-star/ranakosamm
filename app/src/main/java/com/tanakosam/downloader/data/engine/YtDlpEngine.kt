@@ -22,6 +22,7 @@ interface YtDlpEngine {
     ): Result<String>
     fun cancel(processId: String): Boolean
     fun isInitialized(): Boolean
+    fun isAria2cAvailable(): Boolean = false
     fun version(): String?
     fun setCookies(content: String): Result<Unit>
     fun hasCookies(): Boolean

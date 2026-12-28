@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
@@ -27,11 +28,15 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Divider
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
@@ -43,6 +48,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,7 +64,26 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.data.download.DownloadManager
+import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.ui.common.formatBytes
+
+private enum class FormatCategory(val title: String, val subtitle: String) {
+    VIDEO_AUDIO("Video + Audio", "Video with sound, one merged file"),
+    AUDIO_ONLY("Audio only", "Music / audio track, MP3, M4A or Opus"),
+    THUMBNAIL("Thumbnail", "Cover image only")
+}
+
+private val THUMBNAIL_OPTION = FormatOption(
+    formatId = DownloadManager.THUMBNAIL_FORMAT_ID,
+    label = "Thumbnail • Image",
+    ext = "jpg",
+    height = null,
+    vcodec = null,
+    acodec = null,
+    fileSizeBytes = null,
+    isAudioOnly = false,
+    isVideoOnly = false
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -71,8 +98,19 @@ fun DetailsScreen(
     val colors = MaterialTheme.colorScheme
     val audioPref = TanaKosamApp.instance.settings.defaultAudioFormat
 
+    var category by remember(url) { mutableStateOf(FormatCategory.VIDEO_AUDIO) }
+    var categoryExpanded by remember { mutableStateOf(false) }
+
     LaunchedEffect(url) {
         vm.load(url)
+    }
+
+    // Audio-only sources have no video formats; start the dropdown on "Audio only".
+    LaunchedEffect(state.meta) {
+        val formats = state.meta?.formats ?: return@LaunchedEffect
+        if (formats.isNotEmpty() && formats.none { !it.isAudioOnly }) {
+            category = FormatCategory.AUDIO_ONLY
+        }
     }
 
     Scaffold(
@@ -100,8 +138,10 @@ fun DetailsScreen(
         },
         bottomBar = {
             val meta = state.meta
-            val selected = meta?.formats?.find {
-                it.formatId == state.selectedFormatId
+            val selected = when {
+                meta == null -> null
+                state.selectedFormatId == DownloadManager.THUMBNAIL_FORMAT_ID -> THUMBNAIL_OPTION
+                else -> meta.formats.find { it.formatId == state.selectedFormatId }
             }
 
             if (meta != null && selected != null) {
@@ -326,7 +366,7 @@ fun DetailsScreen(
                     item {
                         Column {
                             Text(
-                                "Choose quality",
+                                "Choose what to download",
                                 fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -334,14 +374,189 @@ fun DetailsScreen(
                             Spacer(Modifier.height(5.dp))
 
                             Text(
-                                "Every video option includes video + audio in one file. Sizes are for the final file.",
+                                "Pick a category, then a quality. Every video option includes video + audio in one file.",
+                                fontSize = 13.sp,
+                                color = colors.onSurfaceVariant
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+
+                            ExposedDropdownMenuBox(
+                                expanded = categoryExpanded,
+                                onExpandedChange = { categoryExpanded = !categoryExpanded }
+                            ) {
+                                OutlinedTextField(
+                                    value = category.title,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("Download type") },
+                                    supportingText = { Text(category.subtitle) },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(
+                                            expanded = categoryExpanded
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .menuAnchor(),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+
+                                ExposedDropdownMenu(
+                                    expanded = categoryExpanded,
+                                    onDismissRequest = { categoryExpanded = false }
+                                ) {
+                                    FormatCategory.entries.forEach { option ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Text(
+                                                        option.title,
+                                                        fontWeight = if (option == category) {
+                                                            FontWeight.Bold
+                                                        } else {
+                                                            FontWeight.Normal
+                                                        }
+                                                    )
+                                                    Text(
+                                                        option.subtitle,
+                                                        fontSize = 11.sp,
+                                                        color = colors.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                categoryExpanded = false
+                                                category = option
+                                                when (option) {
+                                                    FormatCategory.THUMBNAIL -> {
+                                                        vm.selectFormat(DownloadManager.THUMBNAIL_FORMAT_ID)
+                                                    }
+                                                    FormatCategory.AUDIO_ONLY -> {
+                                                        val current = meta.formats.find {
+                                                            it.formatId == state.selectedFormatId
+                                                        }
+                                                        if (current == null || !current.isAudioOnly) {
+                                                            meta.formats.firstOrNull { it.isAudioOnly }
+                                                                ?.let { vm.selectFormat(it.formatId) }
+                                                        }
+                                                    }
+                                                    FormatCategory.VIDEO_AUDIO -> {
+                                                        val current = meta.formats.find {
+                                                            it.formatId == state.selectedFormatId
+                                                        }
+                                                        if (current == null || current.isAudioOnly) {
+                                                            val videos = meta.formats
+                                                                .filter { !it.isAudioOnly }
+                                                                .sortedByDescending { it.height ?: 0 }
+                                                            (videos.firstOrNull { (it.height ?: 0) <= 1080 }
+                                                                ?: videos.firstOrNull())
+                                                                ?.let { vm.selectFormat(it.formatId) }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (category == FormatCategory.THUMBNAIL) {
+                        item {
+                            val selected =
+                                state.selectedFormatId == DownloadManager.THUMBNAIL_FORMAT_ID
+
+                            Card(
+                                onClick = {
+                                    vm.selectFormat(DownloadManager.THUMBNAIL_FORMAT_ID)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (selected) {
+                                        colors.primaryContainer
+                                    } else {
+                                        colors.surface
+                                    }
+                                ),
+                                border = if (selected) {
+                                    BorderStroke(1.5.dp, colors.primary)
+                                } else null
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(
+                                        selected = selected,
+                                        onClick = {
+                                            vm.selectFormat(DownloadManager.THUMBNAIL_FORMAT_ID)
+                                        }
+                                    )
+
+                                    Spacer(Modifier.width(10.dp))
+
+                                    Column(
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            "Thumbnail image",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp
+                                        )
+
+                                        Spacer(Modifier.height(4.dp))
+
+                                        Text(
+                                            if (meta.thumbnail.isNullOrBlank()) {
+                                                "No thumbnail available for this video"
+                                            } else {
+                                                "Cover image only • saved to Pictures/TanaKosam"
+                                            },
+                                            fontSize = 12.sp,
+                                            color = if (selected) {
+                                                colors.primary
+                                            } else {
+                                                colors.onSurfaceVariant
+                                            }
+                                        )
+                                    }
+
+                                    Icon(
+                                        Icons.Default.Image,
+                                        contentDescription = null,
+                                        tint = colors.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val visibleFormats = when (category) {
+                        FormatCategory.VIDEO_AUDIO -> meta.formats.filter { !it.isAudioOnly }
+                        FormatCategory.AUDIO_ONLY -> meta.formats.filter { it.isAudioOnly }
+                        FormatCategory.THUMBNAIL -> emptyList()
+                    }
+
+                    if (visibleFormats.isEmpty() && category != FormatCategory.THUMBNAIL) {
+                        item {
+                            Text(
+                                if (category == FormatCategory.AUDIO_ONLY) {
+                                    "No audio-only options available for this link."
+                                } else {
+                                    "No video + audio options available for this link."
+                                },
                                 fontSize = 13.sp,
                                 color = colors.onSurfaceVariant
                             )
                         }
                     }
 
-                    items(meta.formats, key = { it.formatId + it.label }) { format ->
+                    items(visibleFormats, key = { it.formatId + it.label }) { format ->
                         val selected =
                             state.selectedFormatId == format.formatId
 
@@ -441,7 +656,8 @@ fun DetailsScreen(
 
                                 Text(
                                     "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
-                                        "4K videos also offer MP3 and Opus audio muxed with the video.",
+                                        "4K videos also offer MP3 and Opus audio muxed with the video. " +
+                                        "Thumbnails are saved as images in Pictures/TanaKosam.",
                                     fontSize = 12.sp,
                                     color = colors.onSurfaceVariant,
                                     lineHeight = 18.sp

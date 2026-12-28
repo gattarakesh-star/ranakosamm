@@ -1,5 +1,6 @@
 package com.tanakosam.downloader.ui.settings
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,6 +14,7 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Cookie
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,12 +22,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.BuildConfig
 import com.tanakosam.downloader.TanaKosamApp
+import com.tanakosam.downloader.data.drive.DriveAuthState
+import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.settings.SettingsRepository
 import com.tanakosam.downloader.data.update.AppUpdateInfo
@@ -57,6 +63,8 @@ fun SettingsScreen(
     var maxConcurrent by remember {
         mutableStateOf(settings.maxConcurrentDownloads.toString())
     }
+    var downloadEngine by remember { mutableStateOf(settings.downloadEngine) }
+    var aria2cReady by remember { mutableStateOf(engine.isAria2cAvailable()) }
     var cookies by remember { mutableStateOf("") }
 
     var updateStage by remember { mutableStateOf(UpdateStage.Idle) }
@@ -69,7 +77,24 @@ fun SettingsScreen(
     var appCheckError by remember { mutableStateOf(false) }
     var showAppUpdateDialog by remember { mutableStateOf(false) }
 
+    val driveStatus by DriveManager.status.collectAsState()
+    val driveAuth by DriveManager.auth.collectAsState()
+    var tokenInput by remember { mutableStateOf("") }
+    val uriHandler = LocalUriHandler.current
+
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        aria2cReady = engine.isAria2cAvailable()
+        DriveManager.refreshStatus()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            DriveManager.cancelBrowserAuth()
+            DriveManager.resetAuthState()
+        }
+    }
 
     Scaffold(
         containerColor = colors.background,
@@ -147,6 +172,42 @@ fun SettingsScreen(
                             dark = it
                             settings.setDarkTheme(it)
                         }
+                    )
+                }
+
+                SettingsDivider()
+
+                // Download engine
+
+                SettingsLabel(
+                    title = "Download engine",
+                    subtitle = "aria2c downloads with many connections for faster speeds; it falls back to the built-in engine for streaming formats (HLS/DASH)"
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("aria2c" to "aria2c (fast)", "native" to "Built-in").forEach { (value, label) ->
+                        FilterChip(
+                            selected = downloadEngine == value,
+                            onClick = {
+                                downloadEngine = value
+                                settings.setDownloadEngine(value)
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+
+                if (!aria2cReady) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "aria2c is not loaded (still starting up) — the built-in engine is used meanwhile.",
+                        fontSize = 11.sp,
+                        color = colors.onSurfaceVariant
                     )
                 }
 
@@ -372,6 +433,236 @@ fun SettingsScreen(
                 }
             }
 
+            // GOOGLE DRIVE
+
+            SettingsSection(
+                title = "Google Drive",
+                subtitle = "Upload finished downloads with rclone",
+                icon = Icons.Default.CloudUpload
+            ) {
+                val waiting = driveAuth as? DriveAuthState.WaitingForBrowser
+                val busy = driveAuth is DriveAuthState.Starting ||
+                    driveAuth is DriveAuthState.Finishing
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (driveStatus.connected) {
+                        colors.primaryContainer
+                    } else {
+                        colors.surfaceVariant
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            if (driveStatus.connected) {
+                                Icons.Default.CheckCircle
+                            } else {
+                                Icons.Default.Info
+                            },
+                            contentDescription = null,
+                            tint = if (driveStatus.connected) {
+                                colors.primary
+                            } else {
+                                colors.onSurfaceVariant
+                            }
+                        )
+
+                        Spacer(Modifier.width(9.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                if (driveStatus.connected) {
+                                    "Connected to Google Drive"
+                                } else {
+                                    "Not connected"
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            if (driveStatus.connected && !driveStatus.quotaText.isNullOrBlank()) {
+                                Text(
+                                    "Drive storage: ${driveStatus.quotaText}",
+                                    fontSize = 11.sp,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                            if (!driveStatus.connected && !driveStatus.error.isNullOrBlank()) {
+                                Text(
+                                    driveStatus.error.orEmpty(),
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp,
+                                    color = colors.error,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                when (val a = driveAuth) {
+                    is DriveAuthState.Starting, is DriveAuthState.Finishing -> {
+                        Spacer(Modifier.height(10.dp))
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (a is DriveAuthState.Starting) {
+                                "Starting Google sign-in…"
+                            } else {
+                                "Finishing sign-in…"
+                            },
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+
+                    is DriveAuthState.WaitingForBrowser -> {
+                        Spacer(Modifier.height(12.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = colors.primaryContainer.copy(alpha = 0.6f)
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Text(
+                                    "Complete sign-in in your browser",
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.primary
+                                )
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    "After you tap Allow, Google sends you back to Tana Kosam automatically. " +
+                                        "If the browser did not open, tap the link below:",
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
+                                    color = colors.onSurfaceVariant
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    a.url,
+                                    fontSize = 11.sp,
+                                    color = colors.primary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable {
+                                        runCatching { uriHandler.openUri(a.url) }
+                                    }
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { DriveManager.cancelBrowserAuth() },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Cancel sign-in")
+                        }
+                    }
+
+                    is DriveAuthState.Success -> {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Google Drive connected successfully.",
+                            fontSize = 12.sp,
+                            color = colors.primary
+                        )
+                    }
+
+                    is DriveAuthState.Error -> {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            a.message,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            color = colors.error
+                        )
+                        TextButton(onClick = { DriveManager.resetAuthState() }) {
+                            Text("Dismiss")
+                        }
+                    }
+
+                    DriveAuthState.Idle -> Unit
+                }
+
+                if (!driveStatus.connected) {
+                    Spacer(Modifier.height(12.dp))
+
+                    Button(
+                        onClick = { DriveManager.startBrowserAuth() },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        enabled = !busy && waiting == null
+                    ) {
+                        Text("Sign in with Google")
+                    }
+
+                    if (waiting == null && !busy) {
+                        Spacer(Modifier.height(12.dp))
+
+                        OutlinedTextField(
+                            value = tokenInput,
+                            onValueChange = { tokenInput = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(118.dp),
+                            placeholder = {
+                                Text("{\"access_token\":\"...\",\"refresh_token\":\"...\"}")
+                            },
+                            label = { Text("Or paste rclone token JSON") },
+                            maxLines = 4,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+
+                        Spacer(Modifier.height(8.dp))
+
+                        OutlinedButton(
+                            onClick = {
+                                val raw = tokenInput
+                                tokenInput = ""
+                                DriveManager.connectWithToken(raw)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            enabled = tokenInput.isNotBlank()
+                        ) {
+                            Text("Connect with token")
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        Text(
+                            "Token method: on a computer or another phone run " +
+                                "rclone authorize \"drive\", approve in the browser, then copy the JSON " +
+                                "line it prints and paste it here.",
+                            fontSize = 11.sp,
+                            lineHeight = 17.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.height(12.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            DriveManager.disconnect()
+                            tokenInput = ""
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = colors.error
+                        )
+                    ) {
+                        Text("Disconnect Google Drive")
+                    }
+                }
+            }
+
             // APP UPDATES
 
             SettingsSection(
@@ -483,7 +774,7 @@ fun SettingsScreen(
             // ENGINE AND UPDATES
 
             SettingsSection(
-                title = "Download engine",
+                title = "yt-dlp engine",
                 subtitle = "yt-dlp version and updates",
                 icon = Icons.Default.SystemUpdate
             ) {
