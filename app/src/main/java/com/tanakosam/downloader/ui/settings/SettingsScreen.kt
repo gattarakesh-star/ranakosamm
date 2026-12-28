@@ -24,11 +24,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tanakosam.downloader.BuildConfig
 import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.settings.SettingsRepository
+import com.tanakosam.downloader.data.update.AppUpdateInfo
+import com.tanakosam.downloader.data.update.AppUpdateManager
 import com.tanakosam.downloader.data.update.UpdateInfo
 import com.tanakosam.downloader.data.update.YtDlpUpdateManager
+import com.tanakosam.downloader.ui.update.AppUpdateDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -58,6 +62,12 @@ fun SettingsScreen(
     var updateStage by remember { mutableStateOf(UpdateStage.Idle) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var updateMessage by remember { mutableStateOf("") }
+
+    var checkingApp by remember { mutableStateOf(false) }
+    var appUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var appCheckMessage by remember { mutableStateOf("") }
+    var appCheckError by remember { mutableStateOf(false) }
+    var showAppUpdateDialog by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
 
@@ -360,6 +370,114 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+
+            // APP UPDATES
+
+            SettingsSection(
+                title = "App updates",
+                subtitle = "Get notified when a new version is released",
+                icon = Icons.Default.SystemUpdate
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Installed version",
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            "Tana Kosam app",
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.primaryContainer
+                    ) {
+                        Text(
+                            "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 8.dp
+                            ),
+                            color = colors.primary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                SettingsDivider()
+
+                Button(
+                    onClick = {
+                        checkingApp = true
+                        appCheckMessage = ""
+                        appCheckError = false
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                AppUpdateManager(context).checkForUpdate()
+                            }
+                            checkingApp = false
+                            result.onSuccess { info ->
+                                if (info != null) {
+                                    appUpdate = info
+                                    showAppUpdateDialog = true
+                                    appCheckMessage = "Update available: ${info.versionName}"
+                                } else {
+                                    appUpdate = null
+                                    appCheckMessage =
+                                        "You're using the latest version (${BuildConfig.VERSION_NAME})."
+                                }
+                            }.onFailure {
+                                appCheckError = true
+                                appCheckMessage = "Update check failed: ${it.message}"
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    enabled = !checkingApp
+                ) {
+                    Text(if (checkingApp) "Checking…" else "Check for app updates")
+                }
+
+                if (checkingApp) {
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (appCheckMessage.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        appCheckMessage,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = if (appCheckError) colors.error else colors.onSurfaceVariant
+                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                Text(
+                    "New versions are also checked automatically when you open the app.",
+                    fontSize = 11.sp,
+                    color = colors.onSurfaceVariant
+                )
+            }
+
+            if (showAppUpdateDialog && appUpdate != null) {
+                AppUpdateDialog(
+                    info = appUpdate!!,
+                    onDismiss = { showAppUpdateDialog = false }
+                )
             }
 
             // ENGINE AND UPDATES
