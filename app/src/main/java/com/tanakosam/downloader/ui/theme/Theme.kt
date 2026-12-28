@@ -12,14 +12,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Teal500,
-    onPrimary = Color(0xFF003731),
+    primary = Violet400,
+    onPrimary = Violet950,
 
-    primaryContainer = Teal900,
-    onPrimaryContainer = Teal100,
+    primaryContainer = Violet900,
+    onPrimaryContainer = Violet100,
 
-    secondary = Color(0xFFB1CCC8),
-    onSecondary = Color(0xFF1B3531),
+    secondary = Color(0xFFC9BFF5),
+    onSecondary = Color(0xFF2F2650),
 
     background = Slate900,
     onBackground = DarkTextPrimary,
@@ -41,17 +41,17 @@ private val DarkColorScheme = darkColorScheme(
 
     inverseSurface = Color(0xFFE2E8F0),
     inverseOnSurface = Slate900,
-    inversePrimary = Teal700
+    inversePrimary = Violet700
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = Teal700,
+    primary = Violet700,
     onPrimary = Color.White,
 
-    primaryContainer = Teal100,
-    onPrimaryContainer = Teal900,
+    primaryContainer = Violet100,
+    onPrimaryContainer = Violet950,
 
-    secondary = Color(0xFF4A6360),
+    secondary = Color(0xFF625B71),
     onSecondary = Color.White,
 
     background = Slate50,
@@ -74,7 +74,7 @@ private val LightColorScheme = lightColorScheme(
 
     inverseSurface = Slate800,
     inverseOnSurface = Color(0xFFE6EEF5),
-    inversePrimary = Teal500
+    inversePrimary = Violet400
 )
 
 @Composable

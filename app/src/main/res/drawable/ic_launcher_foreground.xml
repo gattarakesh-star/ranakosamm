@@ -9,7 +9,7 @@
             android:fillColor="#FFFFFF"
             android:pathData="M54,18 L54,62 L38,46 L33,51 L54,72 L75,51 L70,46 L54,62 Z" />
         <path
-            android:fillColor="#CCFBF1"
+            android:fillColor="#EDE9FE"
             android:pathData="M30,78 L78,78 L78,86 L30,86 Z" />
     </group>
 </vector>

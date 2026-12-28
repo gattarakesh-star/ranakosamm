@@ -11,6 +11,8 @@ import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.io.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -174,7 +176,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     private fun mapToMeta(url: String, info: VideoInfo): VideoMeta {
         val durationSec = info.duration?.toLong()?.takeIf { it > 0 }
-        val formats = buildDownloadOptions(info.formats ?: emptyList(), durationSec)
+        val raw = info.formats ?: emptyList()
+        val formats = resolveUnknownSizes(buildDownloadOptions(raw, durationSec), raw)
         return VideoMeta(
             url = url,
             id = info.id,
@@ -188,8 +191,10 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     /**
      * Turns yt-dlp's raw formats into ready-to-download options:
-     *  - one video option per resolution, always containing both video and audio (a single
-     *    combined format, or an explicit video + audio merge pair)
+     *  - for every resolution: one MP4 option (H.264 + AAC when available) plus, when a
+     *    separate WebM video stream exists, one WebM option (VP9/AV1 + Opus). Every video
+     *    option contains both video and audio, either as a single combined format or as an
+     *    explicit video + audio merge pair.
      *  - one audio-only option (converted to the preferred audio format at download time)
      * fileSizeBytes is the size of the final file (actual, or estimated from bitrate/duration).
      */
@@ -199,6 +204,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         val combined = usable.filter { isCombinedFormat(it) }
         val videoOnly = usable.filter { isVideoOnlyFormat(it) }
         val bestAudio = pickBestAudio(audioOnly)
+        val bestWebmAudio = pickBestWebmAudio(audioOnly)
 
         val heights = (combined + videoOnly)
             .mapNotNull { heightOf(it) }
@@ -207,15 +213,17 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
         val options = mutableListOf<FormatOption>()
         for (height in heights) {
-            val bestVideo = pickBestVideo(videoOnly.filter { heightOf(it) == height })
+            val videosAtHeight = videoOnly.filter { heightOf(it) == height }
+            val bestVideo = pickBestVideo(videosAtHeight)
             val bestCombined = pickBestVideo(combined.filter { heightOf(it) == height })
 
             if (bestVideo != null && bestAudio != null) {
+                val useWebm = isWebm(bestVideo) && isWebm(bestAudio)
                 val (size, estimated) = mergedSize(bestVideo, bestAudio, durationSec)
                 options += FormatOption(
-                    formatId = "merge:${bestVideo.formatId}+${bestAudio.formatId}",
-                    label = "${height}p • MP4 • Video + Audio",
-                    ext = "mp4",
+                    formatId = (if (useWebm) "mergewebm:" else "merge:") + "${bestVideo.formatId}+${bestAudio.formatId}",
+                    label = "${height}p • ${if (useWebm) "WebM" else "MP4"} • Video + Audio",
+                    ext = if (useWebm) "webm" else "mp4",
                     height = height,
                     vcodec = bestVideo.vcodec,
                     acodec = bestAudio.acodec,
@@ -233,6 +241,26 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                     height = height,
                     vcodec = bestCombined.vcodec,
                     acodec = bestCombined.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = estimated
+                )
+            }
+
+            // Extra WebM option (VP9/AV1 + Opus) when a distinct WebM video stream exists.
+            val bestWebmVideo = pickBestWebmVideo(videosAtHeight)
+            if (bestWebmVideo != null && bestWebmAudio != null &&
+                bestWebmVideo.formatId != bestVideo?.formatId
+            ) {
+                val (size, estimated) = mergedSize(bestWebmVideo, bestWebmAudio, durationSec)
+                options += FormatOption(
+                    formatId = "mergewebm:${bestWebmVideo.formatId}+${bestWebmAudio.formatId}",
+                    label = "${height}p • WebM • Video + Audio",
+                    ext = "webm",
+                    height = height,
+                    vcodec = bestWebmVideo.vcodec,
+                    acodec = bestWebmAudio.acodec,
                     fileSizeBytes = size,
                     isAudioOnly = false,
                     isVideoOnly = false,
@@ -261,11 +289,12 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             } else {
                 val bestVideo = pickBestVideo(videoOnly)
                 if (bestVideo != null && bestAudio != null) {
+                    val useWebm = isWebm(bestVideo) && isWebm(bestAudio)
                     val (size, estimated) = mergedSize(bestVideo, bestAudio, durationSec)
                     options += FormatOption(
-                        formatId = "merge:${bestVideo.formatId}+${bestAudio.formatId}",
-                        label = "Best quality • MP4 • Video + Audio",
-                        ext = "mp4",
+                        formatId = (if (useWebm) "mergewebm:" else "merge:") + "${bestVideo.formatId}+${bestAudio.formatId}",
+                        label = "Best quality • ${if (useWebm) "WebM" else "MP4"} • Video + Audio",
+                        ext = if (useWebm) "webm" else "mp4",
                         height = bestVideo.height?.takeIf { it > 0 },
                         vcodec = bestVideo.vcodec,
                         acodec = bestAudio.acodec,
@@ -293,20 +322,136 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 sizeIsEstimate = true // converting to mp3/m4a changes the size slightly
             )
         } else if (options.isEmpty()) {
-            options += FormatOption(
-                formatId = "best",
-                label = "Best available • Video + Audio",
-                ext = null,
-                height = null,
-                vcodec = null,
-                acodec = null,
-                fileSizeBytes = null,
-                isAudioOnly = false,
-                isVideoOnly = false,
-                sizeIsEstimate = true
-            )
+            // Last resort: formats whose codec fields are missing/unusual (some sites report
+            // neither vcodec nor acodec). Treat the best video-ish file as a single option.
+            val loose = pickLooseFormat(usable)
+            if (loose != null) {
+                val h = loose.height?.takeIf { it > 0 }
+                val (size, estimated) = rawSize(loose, durationSec)
+                options += FormatOption(
+                    formatId = "single:${loose.formatId}",
+                    label = (if (h != null) "${h}p" else "Best quality") +
+                        " • ${containerLabel(loose.ext)} • Video + Audio",
+                    ext = loose.ext,
+                    height = h,
+                    vcodec = loose.vcodec,
+                    acodec = loose.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = estimated
+                )
+            } else {
+                options += FormatOption(
+                    formatId = "best",
+                    label = "Best available • Video + Audio",
+                    ext = null,
+                    height = null,
+                    vcodec = null,
+                    acodec = null,
+                    fileSizeBytes = null,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = true
+                )
+            }
         }
         return options
+    }
+
+    /**
+     * Some sites (e.g. Instagram) report no size or bitrate at all. For such formats a
+     * lightweight HEAD (then ranged GET) request to the direct media URL is made to read
+     * Content-Length, so the UI can still show a real file size.
+     */
+    private fun resolveUnknownSizes(options: List<FormatOption>, raw: List<VideoFormat>): List<FormatOption> {
+        if (options.none { it.fileSizeBytes == null }) return options
+        val byId = raw.mapNotNull { f -> f.formatId?.let { it to f } }.toMap()
+        val cache = HashMap<String, Long?>()
+
+        fun probe(f: VideoFormat): Long? {
+            val key = f.url ?: return null
+            if (cache.containsKey(key)) return cache[key]
+            val len = probeContentLength(f)
+            cache[key] = len
+            return len
+        }
+
+        return options.map { opt ->
+            if (opt.fileSizeBytes != null) return@map opt
+            val ids = optionFormatIds(opt.formatId)
+            if (ids.isEmpty()) return@map opt
+            val sizes = ids.map { id -> byId[id]?.let { probe(it) } }
+            if (sizes.any { it == null }) {
+                opt
+            } else {
+                opt.copy(
+                    fileSizeBytes = sizes.filterNotNull().sum(),
+                    // Content-Length is exact for direct files; audio conversion changes the size.
+                    sizeIsEstimate = if (opt.isAudioOnly) true else false
+                )
+            }
+        }
+    }
+
+    private fun optionFormatIds(formatId: String): List<String> = when {
+        formatId.startsWith("mergewebm:") -> formatId.removePrefix("mergewebm:").split("+")
+        formatId.startsWith("merge:") -> formatId.removePrefix("merge:").split("+")
+        formatId.startsWith("single:") -> listOf(formatId.removePrefix("single:"))
+        formatId.startsWith("audio:") -> listOf(formatId.removePrefix("audio:"))
+        else -> emptyList()
+    }
+
+    private fun openMediaConnection(url: String, f: VideoFormat, method: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 8000
+            readTimeout = 8000
+            instanceFollowRedirects = true
+            var hasUserAgent = false
+            f.httpHeaders?.forEach { (key, value) ->
+                if (key.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                runCatching { setRequestProperty(key, value) }
+            }
+            if (!hasUserAgent) {
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+                )
+            }
+        }
+
+    private fun probeContentLength(f: VideoFormat): Long? {
+        val mediaUrl = f.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
+        // HLS/DASH manifests are not direct files; Content-Length would be meaningless.
+        if (!f.manifestUrl.isNullOrBlank()) return null
+        return runCatching {
+            val head = openMediaConnection(mediaUrl, f, "HEAD")
+            try {
+                if (head.responseCode in 200..299) {
+                    val len = head.contentLengthLong
+                    if (len > 0) return@runCatching len
+                }
+            } finally {
+                head.disconnect()
+            }
+            val get = openMediaConnection(mediaUrl, f, "GET")
+            get.setRequestProperty("Range", "bytes=0-0")
+            try {
+                val code = get.responseCode
+                if (code == 206 || code == 200) {
+                    val total = get.getHeaderField("Content-Range")
+                        ?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                    if (total != null && total > 0) return@runCatching total
+                    val len = get.contentLengthLong
+                    if (code == 200 && len > 0) return@runCatching len
+                }
+                null
+            } finally {
+                runCatching { get.inputStream?.close() }
+                get.disconnect()
+            }
+        }.getOrNull()
     }
 
     private fun codecValue(codec: String?): String? =
@@ -362,6 +507,38 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         candidates.maxWithOrNull(
             compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
                 .thenBy { if (it.ext?.lowercase() == "m4a") 1 else 0 }
+                .thenBy { if (it.tbr > 0) it.tbr else it.abr }
+                .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+        )
+
+    private val VIDEO_EXTS = setOf("mp4", "webm", "mov", "mkv", "flv", "3gp")
+
+    /** Fallback for sites whose formats lack codec metadata: best real video container. */
+    private fun pickLooseFormat(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.filter { it.ext?.lowercase() in VIDEO_EXTS && !isAudioOnlyFormat(it) }
+            .maxWithOrNull(
+                compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                    .thenBy { containerScore(it.ext) }
+                    .thenBy { it.height }
+                    .thenBy { it.tbr }
+                    .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+            )
+
+    private fun isWebm(f: VideoFormat): Boolean = f.ext?.lowercase() == "webm"
+
+    /** Best WebM (VP9/AV1) video-only stream, preferring direct streams and VP9. */
+    private fun pickBestWebmVideo(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.filter { isWebm(it) }.maxWithOrNull(
+            compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { codecScore(it.vcodec) }
+                .thenBy { it.tbr }
+                .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+        )
+
+    /** Best WebM (Opus) audio stream, preferring direct streams and highest bitrate. */
+    private fun pickBestWebmAudio(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.filter { isWebm(it) }.maxWithOrNull(
+            compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
                 .thenBy { if (it.tbr > 0) it.tbr else it.abr }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )

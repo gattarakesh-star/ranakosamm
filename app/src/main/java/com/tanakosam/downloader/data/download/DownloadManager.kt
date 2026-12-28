@@ -234,25 +234,28 @@ object DownloadManager {
         }
         val f = task.formatId
         // New options carry an explicit selector prefix:
-        //   merge:137+140  -> video-only format + audio format, merged into one file
-        //   single:22      -> single format that already contains video + audio
-        //   audio:140      -> handled above (isAudioOnly)
+        //   merge:137+140      -> video-only format + audio format, merged into one MP4
+        //   mergewebm:248+251  -> video-only format + audio format, merged into one WebM
+        //   single:22          -> single format that already contains video + audio
+        //   audio:140          -> handled above (isAudioOnly)
         // Plain ids are legacy tasks saved by older app versions.
+        val isWebm = f?.startsWith("mergewebm:") == true
         val selector = when {
             f.isNullOrBlank() || f == "best" -> "bestvideo*+bestaudio/best"
+            f.startsWith("mergewebm:") -> f.removePrefix("mergewebm:")
             f.startsWith("merge:") -> f.removePrefix("merge:")
             f.startsWith("single:") -> f.removePrefix("single:")
             f.startsWith("audio:") -> "bestvideo*+bestaudio/best"
             f.contains("+") -> f
             else -> "$f+bestaudio/$f/best"
         }
-        val withFallback = if (selector == "bestvideo*+bestaudio/best") {
-            selector
-        } else {
-            "$selector/bestvideo*+bestaudio/best"
+        val withFallback = when {
+            selector == "bestvideo*+bestaudio/best" -> selector
+            isWebm -> "$selector/bestvideo*[ext=webm]+bestaudio[ext=webm]/best[ext=webm]/best"
+            else -> "$selector/bestvideo*+bestaudio/best"
         }
         request.addOption("-f", withFallback)
-        request.addOption("--merge-output-format", "mp4")
+        request.addOption("--merge-output-format", if (isWebm) "webm" else "mp4")
     }
 
     private fun onProgress(taskId: String, p: DownloadProgress) {
