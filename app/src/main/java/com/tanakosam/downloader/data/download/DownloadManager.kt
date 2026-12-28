@@ -220,18 +220,27 @@ object DownloadManager {
 
     private fun buildFormatOptions(request: YoutubeDLRequest, task: DownloadTask) {
         if (task.isAudioOnly) {
-            val fmt = when (task.audioFormat?.lowercase()) {
-                "mp3" -> "mp3"
-                "m4a" -> "m4a"
-                "wav" -> "wav"
-                "opus" -> "opus"
-                else -> "mp3"
-            }
-            // Audio options carry the exact source stream:
-            //   audio:<id>      -> best audio converted to the preferred format
-            //   audioopus:<id>  -> original Opus stream, stream-copied to .opus (no re-encode)
             val f = task.formatId
+            // Audio options carry the exact source stream and the explicit target format:
+            //   audiomp3:<id>   -> best audio converted to MP3
+            //   audiom4a:<id>   -> original AAC remuxed to .m4a (converted if no AAC source)
+            //   audioopus:<id>  -> original Opus stream-copied to .opus (converted if needed)
+            //   audio:<id>      -> legacy: convert to the preferred format from Settings
+            val fmt = when {
+                f?.startsWith("audiomp3:") == true -> "mp3"
+                f?.startsWith("audiom4a:") == true -> "m4a"
+                f?.startsWith("audioopus:") == true -> "opus"
+                else -> when (task.audioFormat?.lowercase()) {
+                    "mp3" -> "mp3"
+                    "m4a" -> "m4a"
+                    "wav" -> "wav"
+                    "opus" -> "opus"
+                    else -> "mp3"
+                }
+            }
             val selector = when {
+                f?.startsWith("audiomp3:") == true -> f.removePrefix("audiomp3:")
+                f?.startsWith("audiom4a:") == true -> f.removePrefix("audiom4a:")
                 f?.startsWith("audioopus:") == true -> f.removePrefix("audioopus:")
                 f?.startsWith("audio:") == true -> f.removePrefix("audio:")
                 else -> "bestaudio/best"
@@ -244,18 +253,26 @@ object DownloadManager {
         }
         val f = task.formatId
         // New options carry an explicit selector prefix:
-        //   merge:137+140      -> video-only format + audio format, merged into one MP4
-        //   mergewebm:248+251  -> video-only format + audio format, merged into one WebM
-        //   single:22          -> single format that already contains video + audio
-        //   audio:140          -> handled above (isAudioOnly)
+        //   merge:137+140        -> video-only format + audio format, merged into one MP4
+        //   mergewebm:248+251    -> video-only format + audio format, merged into one WebM
+        //   mergemp3:401+251     -> 4K video + MP3 audio (audio transcoded to 320k while merging)
+        //   mergeopus:401+251    -> 4K video + opus audio copied, merged into one MP4
+        //   mergeopust:401+140   -> 4K video + audio transcoded to Opus, merged into one MP4
+        //   single:22            -> single format that already contains video + audio
+        //   audio*:140           -> handled above (isAudioOnly)
         // Plain ids are legacy tasks saved by older app versions.
         val isWebm = f?.startsWith("mergewebm:") == true
+        val isMp3Merge = f?.startsWith("mergemp3:") == true
+        val isOpusTranscode = f?.startsWith("mergeopust:") == true
         val selector = when {
             f.isNullOrBlank() || f == "best" -> "bestvideo*+bestaudio/best"
             f.startsWith("mergewebm:") -> f.removePrefix("mergewebm:")
+            f.startsWith("mergemp3:") -> f.removePrefix("mergemp3:")
+            f.startsWith("mergeopus:") -> f.removePrefix("mergeopus:")
+            f.startsWith("mergeopust:") -> f.removePrefix("mergeopust:")
             f.startsWith("merge:") -> f.removePrefix("merge:")
             f.startsWith("single:") -> f.removePrefix("single:")
-            f.startsWith("audio:") -> "bestvideo*+bestaudio/best"
+            f.startsWith("audio") -> "bestvideo*+bestaudio/best"
             f.contains("+") -> f
             else -> "$f+bestaudio/$f/best"
         }
@@ -266,6 +283,19 @@ object DownloadManager {
         }
         request.addOption("-f", withFallback)
         request.addOption("--merge-output-format", if (isWebm) "webm" else "mp4")
+        if (isMp3Merge) {
+            // Merge args are appended after yt-dlp's "-c copy", so audio is re-encoded while
+            // the video stream is still copied untouched.
+            request.addOption(
+                "--postprocessor-args",
+                "Merger:-c:a libmp3lame -b:a 320k -ar 44100 -ac 2"
+            )
+        } else if (isOpusTranscode) {
+            request.addOption(
+                "--postprocessor-args",
+                "Merger:-c:a libopus -b:a 160k -ar 48000 -ac 2"
+            )
+        }
     }
 
     private fun onProgress(taskId: String, p: DownloadProgress) {

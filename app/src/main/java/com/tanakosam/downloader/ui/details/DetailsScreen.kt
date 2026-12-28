@@ -121,6 +121,8 @@ fun DetailsScreen(
                                 isAudioOnly = selected.isAudioOnly,
                                 audioFormat = when {
                                     !selected.isAudioOnly -> null
+                                    selected.formatId.startsWith("audiomp3:") -> "mp3"
+                                    selected.formatId.startsWith("audiom4a:") -> "m4a"
                                     selected.formatId.startsWith("audioopus:") -> "opus"
                                     else -> audioPref
                                 }
@@ -438,8 +440,8 @@ fun DetailsScreen(
                                 Spacer(Modifier.width(10.dp))
 
                                 Text(
-                                    "Videos are saved as a single MP4 or WebM. Audio-only is converted to " +
-                                        "${audioPref.uppercase()} (change in Settings); the Opus option keeps original audio.",
+                                    "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
+                                        "4K videos also offer MP3 and Opus audio muxed with the video.",
                                     fontSize = 12.sp,
                                     color = colors.onSurfaceVariant,
                                     lineHeight = 18.sp

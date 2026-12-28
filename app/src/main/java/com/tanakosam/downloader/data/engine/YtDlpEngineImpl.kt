@@ -284,7 +284,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         val durationSec = info.duration?.toLong()?.takeIf { it > 0 }
         val raw = info.formats ?: emptyList()
         val options = buildDownloadOptions(raw, durationSec)
-        val formats = resolveSizes(options, raw)
+        val formats = resolveSizes(options, raw, durationSec)
         return VideoMeta(
             url = url,
             id = info.id,
@@ -303,8 +303,11 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
      *    option contains both video and audio, either as a single combined format or as an
      *    explicit video + audio merge pair. Sites that omit codec metadata (Twitter/X's
      *    progressive "http-*" mp4 formats, for example) are still listed at every resolution.
-     *  - one audio-only option converted to the preferred audio format at download time,
-     *    plus a dedicated original-quality Opus option when an Opus stream exists.
+     *  - for 4K (2160p) and above: a "Highest quality" option with the best video stream
+     *    plus untouched original audio, a 4K + MP3 option (audio transcoded to 320 kbps MP3
+     *    while merging), a 4K + Opus option, and the standard MP4/WebM options.
+     *  - three audio-only options always: MP3 (converted), M4A (original AAC when available,
+     *    else converted) and Opus (original stream when available, else converted).
      * fileSizeBytes is the size of the final file (actual, or estimated from bitrate/duration).
      */
     private suspend fun buildDownloadOptions(raw: List<VideoFormat>, durationSec: Long?): List<FormatOption> {
@@ -318,6 +321,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         val bestAudio = pickBestAudio(audioOnly)
         val bestWebmAudio = pickBestWebmAudio(audioOnly)
         val bestOpusAudio = pickBestOpusAudio(audioOnly)
+        val bestAacAudio = pickBestAacAudio(audioOnly)
 
         val heights = (combinedLike + videoOnly)
             .mapNotNull { heightOf(it) }
@@ -330,6 +334,41 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             val combinedAtHeight = combinedLike.filter { heightOf(it) == height }
             val bestVideo = pickBestVideo(videosAtHeight)
             val bestCombined = pickBestCombined(combinedAtHeight)
+
+            // 4K / 8K: dedicated highest-quality, 4K + MP3, 4K + Opus and original-audio options.
+            if (height >= UHD_HEIGHT && videosAtHeight.isNotEmpty() && bestAudio != null) {
+                addUhdOptions(
+                    options = options,
+                    height = height,
+                    videos = videosAtHeight,
+                    bestAudio = bestAudio,
+                    bestOpusAudio = bestOpusAudio,
+                    bestAacAudio = bestAacAudio,
+                    bestWebmAudio = bestWebmAudio,
+                    durationSec = durationSec
+                )
+                val bc = bestCombined
+                if (bc != null) {
+                    val (size, estimated) = rawSize(bc, durationSec)
+                    val ext = effectiveExt(bc) ?: "mp4"
+                    val fid = "single:${bc.formatId}"
+                    if (options.none { it.formatId == fid }) {
+                        options += FormatOption(
+                            formatId = fid,
+                            label = "${height}p • ${containerLabel(ext)} • Video + Audio",
+                            ext = ext,
+                            height = height,
+                            vcodec = bc.vcodec,
+                            acodec = bc.acodec,
+                            fileSizeBytes = size,
+                            isAudioOnly = false,
+                            isVideoOnly = false,
+                            sizeIsEstimate = estimated
+                        )
+                    }
+                }
+                continue
+            }
 
             val haveMerge = bestVideo != null && bestAudio != null
             val mergeIsDirect = haveMerge && !isAdaptive(bestVideo!!) && !isAdaptive(bestAudio!!)
@@ -431,31 +470,54 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             }
         }
 
-        val audioTarget = defaultAudioFormat()
+        // Audio-only options: MP3 (converted), M4A (original AAC when available, else
+        // converted) and Opus (original if an Opus stream exists, else converted).
         if (bestAudio != null) {
-            val (size, estimated) = audioOutputSize(bestAudio, durationSec, audioTarget)
+            val (size, estimated) = audioOutputSize(bestAudio, durationSec, "mp3")
             options += FormatOption(
-                formatId = "audio:${bestAudio.formatId}",
-                label = "Audio only • ${audioTarget.uppercase(Locale.US)}",
-                ext = audioTarget,
+                formatId = "audiomp3:${bestAudio.formatId}",
+                label = "Audio only • MP3",
+                ext = "mp3",
                 height = null,
                 vcodec = null,
-                acodec = bestAudio.acodec,
+                acodec = "mp3",
                 fileSizeBytes = size,
                 isAudioOnly = true,
                 isVideoOnly = false,
                 sizeIsEstimate = estimated
             )
         }
-        if (bestOpusAudio != null) {
-            val (size, estimated) = rawSize(bestOpusAudio, durationSec)
+        val m4aSource = bestAacAudio ?: bestAudio
+        if (m4aSource != null) {
+            val (size, estimated) = audioOutputSize(m4aSource, durationSec, "m4a")
             options += FormatOption(
-                formatId = "audioopus:${bestOpusAudio.formatId}",
-                label = "Audio only • Opus (original)",
+                formatId = "audiom4a:${m4aSource.formatId}",
+                label = "Audio only • M4A" + if (bestAacAudio != null) " (original)" else "",
+                ext = "m4a",
+                height = null,
+                vcodec = null,
+                acodec = m4aSource.acodec,
+                fileSizeBytes = size,
+                isAudioOnly = true,
+                isVideoOnly = false,
+                sizeIsEstimate = estimated
+            )
+        }
+        val opusSource = bestOpusAudio ?: bestAudio
+        if (opusSource != null) {
+            val isOriginal = bestOpusAudio != null
+            val (size, estimated) = if (isOriginal) {
+                rawSize(opusSource, durationSec)
+            } else {
+                audioOutputSize(opusSource, durationSec, "opus")
+            }
+            options += FormatOption(
+                formatId = "audioopus:${opusSource.formatId}",
+                label = "Audio only • Opus" + if (isOriginal) " (original)" else "",
                 ext = "opus",
                 height = null,
                 vcodec = null,
-                acodec = bestOpusAudio.acodec,
+                acodec = if (isOriginal) opusSource.acodec else "opus",
                 fileSizeBytes = size,
                 isAudioOnly = true,
                 isVideoOnly = false,
@@ -480,28 +542,212 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     }
 
     /**
+     * Options for 4K (2160p) and higher resolutions:
+     *  - "Highest quality": best video stream (highest bitrate) + untouched best original audio.
+     *  - 4K + MP3 audio: MP4 video + audio transcoded to 320 kbps MP3 while merging.
+     *  - 4K + Opus audio: MP4 video + original Opus stream (or transcoded to Opus).
+     *  - standard MP4 with original audio and WebM with Opus, when distinct.
+     */
+    private fun addUhdOptions(
+        options: MutableList<FormatOption>,
+        height: Int,
+        videos: List<VideoFormat>,
+        bestAudio: VideoFormat,
+        bestOpusAudio: VideoFormat?,
+        bestAacAudio: VideoFormat?,
+        bestWebmAudio: VideoFormat?,
+        durationSec: Long?
+    ) {
+        val added = HashSet<String>()
+        fun add(opt: FormatOption) {
+            if (added.add(opt.formatId)) options += opt
+        }
+
+        val p = "${height}p"
+        val qualityVideo = pickBestQualityVideo(videos)
+        val mp4Video = pickBestVideo(videos)
+        val webmVideo = pickBestWebmVideo(videos)
+
+        // 1. Highest quality: highest-bitrate 4K video + untouched original audio.
+        if (qualityVideo != null) {
+            val useWebm = isWebm(qualityVideo) && bestOpusAudio != null
+            val audio = if (useWebm) bestOpusAudio!! else (bestAacAudio ?: bestAudio)
+            val (size, est) = mergedSize(qualityVideo, audio, durationSec)
+            add(
+                FormatOption(
+                    formatId = (if (useWebm) "mergewebm:" else "merge:") + "${qualityVideo.formatId}+${audio.formatId}",
+                    label = "$p • Highest quality • ${if (useWebm) "WebM" else "MP4"} • Original audio",
+                    ext = if (useWebm) "webm" else "mp4",
+                    height = height,
+                    vcodec = qualityVideo.vcodec,
+                    acodec = audio.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = est
+                )
+            )
+        }
+
+        // 2. 4K + MP3 audio (transcoded to 320 kbps during merge).
+        if (mp4Video != null) {
+            val (vSize, _) = rawSize(mp4Video, durationSec)
+            val (aSize, _) = audioOutputSize(bestAudio, durationSec, "mp3")
+            val total = if (vSize != null && aSize != null) vSize + aSize else null
+            add(
+                FormatOption(
+                    formatId = "mergemp3:${mp4Video.formatId}+${bestAudio.formatId}",
+                    label = "$p • MP4 • Video + MP3 audio",
+                    ext = "mp4",
+                    height = height,
+                    vcodec = mp4Video.vcodec,
+                    acodec = "mp3",
+                    fileSizeBytes = total,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = true
+                )
+            )
+        }
+
+        // 3. 4K + Opus audio (original Opus copied, or best audio transcoded to Opus).
+        if (mp4Video != null) {
+            val opusSrc = bestOpusAudio ?: bestAudio
+            if (bestOpusAudio != null) {
+                val (size, est) = mergedSize(mp4Video, opusSrc, durationSec)
+                add(
+                    FormatOption(
+                        formatId = "mergeopus:${mp4Video.formatId}+${opusSrc.formatId}",
+                        label = "$p • MP4 • Video + Opus audio",
+                        ext = "mp4",
+                        height = height,
+                        vcodec = mp4Video.vcodec,
+                        acodec = opusSrc.acodec,
+                        fileSizeBytes = size,
+                        isAudioOnly = false,
+                        isVideoOnly = false,
+                        sizeIsEstimate = est
+                    )
+                )
+            } else {
+                val (vSize, _) = rawSize(mp4Video, durationSec)
+                val (aSize, _) = audioOutputSize(opusSrc, durationSec, "opus")
+                val total = if (vSize != null && aSize != null) vSize + aSize else null
+                add(
+                    FormatOption(
+                        formatId = "mergeopust:${mp4Video.formatId}+${opusSrc.formatId}",
+                        label = "$p • MP4 • Video + Opus audio",
+                        ext = "mp4",
+                        height = height,
+                        vcodec = mp4Video.vcodec,
+                        acodec = "opus",
+                        fileSizeBytes = total,
+                        isAudioOnly = false,
+                        isVideoOnly = false,
+                        sizeIsEstimate = true
+                    )
+                )
+            }
+        }
+
+        // 4. Standard MP4 with original audio (e.g. AV1/H.264 + AAC).
+        if (mp4Video != null) {
+            val audio = bestAacAudio ?: bestAudio
+            val (size, est) = mergedSize(mp4Video, audio, durationSec)
+            add(
+                FormatOption(
+                    formatId = "merge:${mp4Video.formatId}+${audio.formatId}",
+                    label = "$p • MP4 • Video + Audio",
+                    ext = "mp4",
+                    height = height,
+                    vcodec = mp4Video.vcodec,
+                    acodec = audio.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = est
+                )
+            )
+        }
+
+        // 5. WebM with Opus when a distinct WebM video stream exists.
+        if (webmVideo != null && bestWebmAudio != null) {
+            val (size, est) = mergedSize(webmVideo, bestWebmAudio, durationSec)
+            add(
+                FormatOption(
+                    formatId = "mergewebm:${webmVideo.formatId}+${bestWebmAudio.formatId}",
+                    label = "$p • WebM • Video + Audio",
+                    ext = "webm",
+                    height = height,
+                    vcodec = webmVideo.vcodec,
+                    acodec = bestWebmAudio.acodec,
+                    fileSizeBytes = size,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = est
+                )
+            )
+        }
+    }
+
+    /**
      * Makes displayed sizes as accurate as possible:
      *  - options with exact yt-dlp file sizes are already exact.
      *  - options whose size is missing or estimated (e.g. Twitter's progressive MP4s carry a
      *    bitrate guess that can be far off) are probed for the real Content-Length of their
      *    direct media URL. Probes run in parallel with short timeouts and are cached.
      *  - adaptive/HLS/DASH streams are left with their bitrate × duration estimate.
-     *  - converted audio keeps its target-format estimate.
+     *  - converted audio keeps its target-format estimate; MP3/Opus or AAC audio that is
+     *    only remuxed uses the probed source size; 4K+MP3 uses the probed video size plus
+     *    the MP3 estimate.
      */
-    private suspend fun resolveSizes(options: List<FormatOption>, raw: List<VideoFormat>): List<FormatOption> {
+    private suspend fun resolveSizes(
+        options: List<FormatOption>,
+        raw: List<VideoFormat>,
+        durationSec: Long?
+    ): List<FormatOption> {
         if (options.isEmpty()) return options
         val byId = raw.mapNotNull { f -> f.formatId?.let { it to f } }.toMap()
 
-        data class Plan(val optIndex: Int, val formats: List<VideoFormat>)
+        data class Plan(
+            val optIndex: Int,
+            val formats: List<VideoFormat>,
+            val mixedTarget: String? = null,
+            val mixedAudio: VideoFormat? = null
+        )
 
         val plans = mutableListOf<Plan>()
         options.forEachIndexed { index, opt ->
-            // Converted audio ("audio:<id>") is intentionally an estimate for the output format.
-            if (opt.isAudioOnly && opt.formatId.startsWith("audio:")) return@forEachIndexed
-            if (!opt.formatId.startsWith("audioopus:") && opt.fileSizeBytes != null && !opt.sizeIsEstimate) {
-                return@forEachIndexed
+            val fid = opt.formatId
+            when {
+                fid.startsWith("audiomp3:") -> return@forEachIndexed
+                fid.startsWith("audiom4a:") -> {
+                    val src = byId[fid.removePrefix("audiom4a:")] ?: return@forEachIndexed
+                    // Only exact when the source already is AAC (remux); otherwise it is an estimate.
+                    if (!isAacCodec(src.acodec)) return@forEachIndexed
+                    if (src.fileSize > 0L || canProbe(src)) plans += Plan(index, listOf(src))
+                    return@forEachIndexed
+                }
+                fid.startsWith("audioopus:") -> {
+                    val src = byId[fid.removePrefix("audioopus:")] ?: return@forEachIndexed
+                    if (!isOpusCodec(src)) return@forEachIndexed
+                    if (src.fileSize > 0L || canProbe(src)) plans += Plan(index, listOf(src))
+                    return@forEachIndexed
+                }
+                fid.startsWith("mergemp3:") || fid.startsWith("mergeopust:") -> {
+                    val ids = fid.substringAfter(':').split("+")
+                    if (ids.size != 2) return@forEachIndexed
+                    val vid = byId[ids[0]] ?: return@forEachIndexed
+                    val aud = byId[ids[1]] ?: return@forEachIndexed
+                    val target = if (fid.startsWith("mergemp3:")) "mp3" else "opus"
+                    if (vid.fileSize > 0L || canProbe(vid)) {
+                        plans += Plan(index, listOf(vid), mixedTarget = target, mixedAudio = aud)
+                    }
+                    return@forEachIndexed
+                }
             }
-            val ids = optionFormatIds(opt.formatId)
+            if (opt.fileSizeBytes != null && !opt.sizeIsEstimate) return@forEachIndexed
+            val ids = optionFormatIds(fid)
             if (ids.isEmpty()) return@forEachIndexed
             val formats = ids.mapNotNull { byId[it] }
             if (formats.size != ids.size) return@forEachIndexed
@@ -540,18 +786,30 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                     else -> null
                 }
             }
-            if (sizes.any { it == null }) continue
-            val total = sizes.filterNotNull().sum()
             val opt = options[plan.optIndex]
-            result[plan.optIndex] = opt.copy(fileSizeBytes = total, sizeIsEstimate = false)
+            if (plan.mixedTarget != null && plan.mixedAudio != null) {
+                val videoSize = sizes.firstOrNull() ?: continue
+                val (audioSize, _) = audioOutputSize(plan.mixedAudio, durationSec, plan.mixedTarget)
+                if (audioSize == null) continue
+                result[plan.optIndex] = opt.copy(fileSizeBytes = videoSize + audioSize, sizeIsEstimate = true)
+            } else {
+                if (sizes.any { it == null }) continue
+                val total = sizes.filterNotNull().sum()
+                result[plan.optIndex] = opt.copy(fileSizeBytes = total, sizeIsEstimate = false)
+            }
         }
         return result
     }
 
     private fun optionFormatIds(formatId: String): List<String> = when {
         formatId.startsWith("mergewebm:") -> formatId.removePrefix("mergewebm:").split("+")
+        formatId.startsWith("mergemp3:") -> formatId.removePrefix("mergemp3:").split("+")
+        formatId.startsWith("mergeopus:") -> formatId.removePrefix("mergeopus:").split("+")
+        formatId.startsWith("mergeopust:") -> formatId.removePrefix("mergeopust:").split("+")
         formatId.startsWith("merge:") -> formatId.removePrefix("merge:").split("+")
         formatId.startsWith("single:") -> listOf(formatId.removePrefix("single:"))
+        formatId.startsWith("audiomp3:") -> listOf(formatId.removePrefix("audiomp3:"))
+        formatId.startsWith("audiom4a:") -> listOf(formatId.removePrefix("audiom4a:"))
         formatId.startsWith("audioopus:") -> listOf(formatId.removePrefix("audioopus:"))
         formatId.startsWith("audio:") -> listOf(formatId.removePrefix("audio:"))
         else -> emptyList()
@@ -760,15 +1018,39 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
 
+    private fun isAacCodec(codec: String?): Boolean {
+        val c = codecValue(codec)?.lowercase(Locale.US) ?: return false
+        return c.startsWith("mp4a") || c.startsWith("aac")
+    }
+
+    private fun isOpusCodec(f: VideoFormat): Boolean {
+        val c = codecValue(f.acodec)?.lowercase(Locale.US).orEmpty()
+        return c.startsWith("opus") ||
+            (c.isEmpty() && f.formatId.orEmpty().lowercase(Locale.US).contains("opus"))
+    }
+
     /** Best audio-only stream whose codec is Opus (YouTube formats 249/250/251, etc.). */
     private fun pickBestOpusAudio(candidates: List<VideoFormat>): VideoFormat? =
-        candidates.filter { f ->
-            val acodec = codecValue(f.acodec)?.lowercase(Locale.US).orEmpty()
-            acodec.startsWith("opus") ||
-                (acodec.isEmpty() && f.formatId.orEmpty().lowercase(Locale.US).contains("opus"))
-        }.maxWithOrNull(
+        candidates.filter { isOpusCodec(it) }.maxWithOrNull(
             compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
                 .thenBy { if (it.tbr > 0) it.tbr else it.abr }
+                .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+        )
+
+    /** Best AAC audio-only stream (YouTube format 140, etc.). */
+    private fun pickBestAacAudio(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.filter { isAacCodec(it.acodec) }.maxWithOrNull(
+            compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { if (it.tbr > 0) it.tbr else it.abr }
+                .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+        )
+
+    /** Best video stream by bitrate (used for the 4K "Highest quality" option). */
+    private fun pickBestQualityVideo(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.maxWithOrNull(
+            compareBy<VideoFormat> { if (!isAdaptive(it)) 1 else 0 }
+                .thenBy { it.tbr }
+                .thenBy { codecScore(it.vcodec) }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
 
@@ -869,5 +1151,6 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         private const val PROBE_CONNECT_TIMEOUT_MS = 4000
         private const val PROBE_READ_TIMEOUT_MS = 4000
         private const val PROBE_CACHE_MAX = 400
+        private const val UHD_HEIGHT = 2160
     }
 }

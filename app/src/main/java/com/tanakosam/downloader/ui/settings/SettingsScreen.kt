@@ -169,7 +169,7 @@ fun SettingsScreen(
 
                 SettingsLabel(
                     title = "Default audio format",
-                    subtitle = "Choose your preferred audio format"
+                    subtitle = "MP3, M4A and Opus are always listed for audio-only downloads"
                 )
 
                 Spacer(Modifier.height(10.dp))
