@@ -1,10 +1,20 @@
 package com.tanakosam.downloader.ui.settings
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -12,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.DarkMode
@@ -29,18 +40,28 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.tanakosam.downloader.BuildConfig
 import com.tanakosam.downloader.R
 import com.tanakosam.downloader.TanaKosamApp
@@ -49,7 +70,9 @@ import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.settings.AppIcon
 import com.tanakosam.downloader.data.settings.AppIconManager
+import com.tanakosam.downloader.data.settings.CustomAppIconManager
 import com.tanakosam.downloader.data.settings.SettingsRepository
+import kotlin.math.roundToInt
 import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
 import com.tanakosam.downloader.data.update.UpdateInfo
@@ -1076,6 +1099,19 @@ private fun AppIconPicker() {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     var selected by remember { mutableStateOf(AppIconManager.current(context)) }
+    var customIcon by remember { mutableStateOf(CustomAppIconManager.load(context)) }
+    var cropSource by remember { mutableStateOf<Bitmap?>(null) }
+
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val bmp = decodeBitmapForCrop(context, uri)
+            if (bmp != null) {
+                cropSource = bmp
+            } else {
+                Toast.makeText(context, "Couldn't open that image. Try another one.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     Column {
         Row(
@@ -1223,15 +1259,319 @@ private fun AppIconPicker() {
             }
         }
 
+        Spacer(Modifier.height(14.dp))
+
+        // Upload your own picture -> crop/zoom -> pin to home screen
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = colors.surfaceVariant,
+            border = BorderStroke(1.dp, colors.outlineVariant)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(15.dp))
+                        .background(Color(0xFF050506))
+                        .border(1.dp, colors.outlineVariant, RoundedCornerShape(15.dp))
+                        .clickable { pickImage.launch("image/*") },
+                    contentAlignment = Alignment.Center
+                ) {
+                    val preview = customIcon
+                    if (preview != null) {
+                        Image(
+                            bitmap = preview.asImageBitmap(),
+                            contentDescription = "Custom icon preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize()
+                        )
+                    } else {
+                        Icon(
+                            Icons.Default.AddPhotoAlternate,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Custom icon",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp,
+                        color = colors.onSurface
+                    )
+                    Text(
+                        "Upload any photo, crop & zoom it to fit, then add it to your home screen.",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                OutlinedButton(
+                    onClick = { pickImage.launch("image/*") },
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        if (customIcon == null) "Upload" else "Change",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
         Spacer(Modifier.height(10.dp))
 
         Text(
-            text = "Your chosen icon replaces the one on your home screen within a few seconds. If your launcher doesn't refresh it, restart the launcher or re-add the app shortcut.",
+            text = "Your cropped picture is added as a Tana Kosam home-screen shortcut — Android doesn't let apps swap the installed icon to an arbitrary photo. The four presets above change the main app icon.",
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+            color = colors.onSurfaceVariant
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        Text(
+            text = "A chosen preset icon replaces the one on your home screen within a few seconds. If your launcher doesn't refresh it, restart the launcher or re-add the app shortcut.",
             fontSize = 11.sp,
             lineHeight = 15.sp,
             color = colors.onSurfaceVariant
         )
     }
+
+    cropSource?.let { src ->
+        CropIconDialog(
+            source = src,
+            onDismiss = { cropSource = null },
+            onConfirm = { cropped ->
+                val saved = CustomAppIconManager.save(context, cropped)
+                if (saved) {
+                    customIcon = cropped
+                    val pinned = CustomAppIconManager.pinShortcut(context, cropped)
+                    Toast.makeText(
+                        context,
+                        if (pinned) {
+                            "Custom icon ready — confirm \"Add to home screen\" if your launcher asks."
+                        } else {
+                            "Custom icon saved, but this launcher doesn't support pinned shortcuts."
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(context, "Couldn't save the cropped icon.", Toast.LENGTH_SHORT).show()
+                }
+                cropSource = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun CropIconDialog(
+    source: Bitmap,
+    onDismiss: () -> Unit,
+    onConfirm: (Bitmap) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val sourceImage = remember(source) { source.asImageBitmap() }
+    val zoom = remember { mutableFloatStateOf(1f) }
+    val offset = remember { mutableStateOf(Offset.Zero) }
+    val viewport = remember { mutableStateOf(IntSize.Zero) }
+
+    fun clamp(candidate: Offset, zoomValue: Float): Offset {
+        val vp = viewport.value
+        if (vp.width <= 0 || vp.height <= 0) return Offset.Zero
+        val baseScale = maxOf(vp.width.toFloat() / source.width, vp.height.toFloat() / source.height)
+        val scale = baseScale * zoomValue
+        val maxX = ((source.width * scale - vp.width) / 2f).coerceAtLeast(0f)
+        val maxY = ((source.height * scale - vp.height) / 2f).coerceAtLeast(0f)
+        return Offset(candidate.x.coerceIn(-maxX, maxX), candidate.y.coerceIn(-maxY, maxY))
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(26.dp),
+                color = colors.surface,
+                border = BorderStroke(1.dp, colors.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "Crop your icon",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onSurface
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Drag to move, pinch or use the slider to zoom. Your launcher shows the area inside the circle.",
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = colors.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(14.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .size(252.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF050506))
+                            .border(1.5.dp, colors.primary.copy(alpha = 0.65f), CircleShape)
+                            .onSizeChanged { size ->
+                                viewport.value = size
+                                offset.value = clamp(offset.value, zoom.floatValue)
+                            }
+                            .pointerInput(Unit) {
+                                detectTransformGestures { _, pan, gestureZoom, _ ->
+                                    val newZoom = (zoom.floatValue * gestureZoom).coerceIn(1f, 6f)
+                                    zoom.floatValue = newZoom
+                                    offset.value = clamp(offset.value + pan, newZoom)
+                                }
+                            }
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val vpW = size.width
+                            val vpH = size.height
+                            if (vpW <= 0f || vpH <= 0f) return@Canvas
+                            val baseScale = maxOf(vpW / source.width, vpH / source.height)
+                            val scale = baseScale * zoom.floatValue
+                            val drawW = (source.width * scale).roundToInt()
+                            val drawH = (source.height * scale).roundToInt()
+                            val left = ((vpW - drawW) / 2f + offset.value.x).roundToInt()
+                            val top = ((vpH - drawH) / 2f + offset.value.y).roundToInt()
+                            drawImage(
+                                image = sourceImage,
+                                dstOffset = IntOffset(left, top),
+                                dstSize = IntSize(drawW, drawH),
+                                filterQuality = FilterQuality.High
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Slider(
+                        value = zoom.floatValue,
+                        onValueChange = { value ->
+                            zoom.floatValue = value
+                            offset.value = clamp(offset.value, value)
+                        },
+                        valueRange = 1f..6f,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = onDismiss) {
+                            Text("Cancel")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                val vp = viewport.value
+                                if (vp.width > 0) {
+                                    onConfirm(cropToSquare(source, vp.width, zoom.floatValue, offset.value))
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Text("Use this icon")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun decodeBitmapForCrop(context: android.content.Context, uri: Uri, maxDim: Int = 1600): Bitmap? {
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val src = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                val w = info.size.width
+                val h = info.size.height
+                val longest = maxOf(w, h)
+                if (longest > maxDim) {
+                    val ratio = maxDim.toFloat() / longest
+                    decoder.setTargetSize(
+                        (w * ratio).roundToInt().coerceAtLeast(1),
+                        (h * ratio).roundToInt().coerceAtLeast(1)
+                    )
+                }
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while (maxOf(w, h) / sample > maxDim * 2) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            }
+        }
+    } catch (t: Throwable) {
+        null
+    }
+}
+
+private fun cropToSquare(source: Bitmap, viewportPx: Int, zoom: Float, offset: Offset): Bitmap {
+    val outSize = 432
+    val out = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
+    val baseScale = maxOf(viewportPx.toFloat() / source.width, viewportPx.toFloat() / source.height)
+    val scale = baseScale * zoom
+    val cropSize = viewportPx / scale
+    val cx = source.width / 2f - offset.x / scale
+    val cy = source.height / 2f - offset.y / scale
+    val left = cx - cropSize / 2f
+    val top = cy - cropSize / 2f
+    val canvas = android.graphics.Canvas(out)
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+    val ratio = outSize / cropSize
+    val matrix = android.graphics.Matrix().apply {
+        postScale(ratio, ratio)
+        postTranslate(-left * ratio, -top * ratio)
+    }
+    canvas.drawBitmap(source, matrix, paint)
+    return out
 }
 
 @Composable

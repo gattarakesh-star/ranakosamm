@@ -14,8 +14,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 15
-        versionName = "1.11.1"
+        versionCode = 16
+        versionName = "1.12.0"
 
         // Optional build-time defaults for cloud upload (Oracle worker). Example:
         //   gradle assembleRelease -Ptanakosam.cloudWorkerUrl=https://your-vm:8080 -Ptanakosam.cloudApiKey=secret
@@ -38,8 +38,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = signingConfigs.create("release") {
                 storeFile = file("../upload-keystore.jks")
                 storePassword = "tanakosam123"
