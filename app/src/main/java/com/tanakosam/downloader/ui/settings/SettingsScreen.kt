@@ -278,35 +278,28 @@ fun SettingsScreen(
                         Text("Latest: ${updateInfo!!.latestVersion}  (installed: ${engine.version() ?: "?"})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                         Button(
                             onClick = {
-                                val url = updateInfo!!.downloadUrl ?: return@Button
+                                val info = updateInfo ?: return@Button
+                                val url = info.downloadUrl ?: return@Button
                                 updateStage = UpdateStage.Downloading
                                 updateMessage = "Downloading update..."
                                 scope.launch {
+                                    val mgr = YtDlpUpdateManager(context, engine.version())
                                     val dl = withContext(Dispatchers.IO) {
-                                        YtDlpUpdateManager(context, engine.version()).downloadUpdate(url)
+                                        mgr.downloadUpdate(url, info.checksumUrl)
                                     }
                                     dl.onSuccess { file ->
-                                        updateMessage = "Verifying update..."
-                                        val mgr = YtDlpUpdateManager(context, engine.version())
-                                        val ok = file.exists() && file.length() > 0
-                                        if (ok) {
-                                            updateStage = UpdateStage.Downloading
-                                            updateMessage = "Installing update..."
-                                            val inst = mgr.install(file)
-                                            inst.onSuccess {
-                                                updateStage = UpdateStage.Done
-                                                updateMessage = "yt-dlp updated. Restart app to use new version."
-                                            }.onFailure {
-                                                updateStage = UpdateStage.Error
-                                                updateMessage = "Install failed (previous version kept): ${it.message}"
-                                            }
-                                        } else {
+                                        updateMessage = "Installing update..."
+                                        val inst = mgr.install(file, info.latestVersion)
+                                        inst.onSuccess {
+                                            updateStage = UpdateStage.Done
+                                            updateMessage = "yt-dlp updated to ${info.latestVersion}. Restart app to use new version."
+                                        }.onFailure {
                                             updateStage = UpdateStage.Error
-                                            updateMessage = "Update verification failed (checksum unavailable for manual install)."
+                                            updateMessage = "Install failed (previous version kept): ${it.message}"
                                         }
                                     }.onFailure {
                                         updateStage = UpdateStage.Error
-                                        updateMessage = "Download failed: ${it.message}"
+                                        updateMessage = "Download/verification failed: ${it.message}"
                                     }
                                 }
                             },

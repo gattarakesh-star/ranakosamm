@@ -11,7 +11,6 @@ import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
 import kotlin.io.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -23,27 +22,32 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private val initMutex = Mutex()
     @Volatile private var initialized = false
     private val cookiesFile: File = File(appContext.filesDir, "ytdlp_cookies.txt")
-    private val jsRuntimeFile: File = File(appContext.filesDir, "qjs")
+    private val versionMarkerFile: File = File(appContext.filesDir, "ytdlp_version.txt")
+    private val installedYtDlpFile: File = File(
+        File(appContext.noBackupFilesDir, "youtubedl-android"),
+        "yt-dlp/yt-dlp"
+    )
+    private val jsRuntimeFile: File = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so")
 
     override fun isInitialized(): Boolean = initialized
 
-    override fun version(): String? = try {
-        YoutubeDL.getInstance().versionName(appContext)
-    } catch (_: Throwable) {
-        null
-    }
+    override fun version(): String? = runCatching {
+        versionMarkerFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+    }.getOrNull()
 
     override suspend fun initialize(): Result<Unit> = withContext(Dispatchers.IO) {
         initMutex.withLock {
             if (initialized) return@withContext Result.success(Unit)
             runCatching {
-                extractAssetIfNeeded("qjs", jsRuntimeFile)
-                jsRuntimeFile.setReadable(true, false)
-                jsRuntimeFile.setExecutable(true, false)
                 YoutubeDL.getInstance().init(appContext)
+                installBundledYtDlpIfNeeded()
                 FFmpeg.getInstance().init(appContext)
                 initialized = true
-                Log.i(TAG, "Engine initialized. yt-dlp=${version()}, js=${jsRuntimeFile.exists()}")
+                Log.i(
+                    TAG,
+                    "Engine initialized. yt-dlp=${version()} (${installedYtDlpFile.length()} bytes), " +
+                        "js=${jsRuntimeFile.absolutePath} exists=${jsRuntimeFile.exists()}"
+                )
                 Unit
             }.onFailure {
                 Log.e(TAG, "Engine init failed", it)
@@ -51,13 +55,45 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         }
     }
 
-    private fun extractAssetIfNeeded(assetName: String, dest: File) {
-        if (dest.exists() && dest.length() > 0) return
-        appContext.assets.open(assetName).use { input ->
-            FileOutputStream(dest).use { output ->
-                input.copyTo(output)
-            }
+    /**
+     * youtubedl-android 0.17.2 ships yt-dlp 2024.09.27, which predates YouTube JS challenge
+     * support (--js-runtimes). Replace the library-extracted zipapp with the newer release
+     * bundled in assets/ytdlp. A newer version installed through the in-app updater (tracked
+     * in ytdlp_version.txt) is left untouched.
+     */
+    private fun installBundledYtDlpIfNeeded() {
+        val installedVersion = version()
+        val needsInstall = !installedYtDlpFile.exists() ||
+            installedYtDlpFile.length() < 1_000_000L ||
+            installedVersion.isNullOrBlank() ||
+            isVersionNewer(BUNDLED_YTDLP_VERSION, installedVersion)
+        if (!needsInstall) {
+            Log.i(TAG, "Keeping installed yt-dlp $installedVersion (bundled $BUNDLED_YTDLP_VERSION)")
+            return
         }
+        installedYtDlpFile.parentFile?.mkdirs()
+        val tmp = File(installedYtDlpFile.parentFile, "yt-dlp.new")
+        appContext.assets.open(BUNDLED_YTDLP_ASSET).use { input ->
+            FileOutputStream(tmp).use { output -> input.copyTo(output) }
+        }
+        if (installedYtDlpFile.exists()) installedYtDlpFile.delete()
+        if (!tmp.renameTo(installedYtDlpFile)) {
+            tmp.copyTo(installedYtDlpFile, overwrite = true)
+            tmp.delete()
+        }
+        versionMarkerFile.writeText(BUNDLED_YTDLP_VERSION)
+        Log.i(TAG, "Installed bundled yt-dlp $BUNDLED_YTDLP_VERSION (${installedYtDlpFile.length()} bytes)")
+    }
+
+    private fun isVersionNewer(candidate: String, current: String): Boolean {
+        val a = candidate.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        val b = current.split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val x = a.getOrElse(i) { 0 }
+            val y = b.getOrElse(i) { 0 }
+            if (x != y) return x > y
+        }
+        return false
     }
 
     override suspend fun getVideoMeta(url: String): Result<VideoMeta> = withContext(Dispatchers.IO) {
@@ -131,6 +167,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     private fun addJsRuntime(request: YoutubeDLRequest) {
         if (jsRuntimeFile.exists() && jsRuntimeFile.length() > 0) {
+            request.addOption("--no-js-runtimes")
             request.addOption("--js-runtimes", "quickjs:${jsRuntimeFile.absolutePath}")
         }
     }
@@ -216,5 +253,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     companion object {
         private const val TAG = "YtDlpEngine"
+        const val BUNDLED_YTDLP_VERSION = "2026.12.12"
+        private const val BUNDLED_YTDLP_ASSET = "ytdlp"
     }
 }
