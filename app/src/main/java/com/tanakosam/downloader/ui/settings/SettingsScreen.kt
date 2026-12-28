@@ -1,50 +1,29 @@
 package com.tanakosam.downloader.ui.settings
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.outlined.DarkMode
-import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Cookie
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.settings.SettingsRepository
@@ -54,7 +33,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class UpdateStage { Idle, Checking, Available, Downloading, Done, Error }
+enum class UpdateStage {
+    Idle, Checking, Available, Downloading, Done, Error
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,11 +45,16 @@ fun SettingsScreen(
     engine: YtDlpEngine = TanaKosamApp.instance.engine
 ) {
     val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+
     var dark by remember { mutableStateOf(settings.isDarkTheme) }
     var quality by remember { mutableStateOf(settings.defaultQuality) }
     var audio by remember { mutableStateOf(settings.defaultAudioFormat) }
-    var maxConcurrent by remember { mutableStateOf(settings.maxConcurrentDownloads.toString()) }
+    var maxConcurrent by remember {
+        mutableStateOf(settings.maxConcurrentDownloads.toString())
+    }
     var cookies by remember { mutableStateOf("") }
+
     var updateStage by remember { mutableStateOf(UpdateStage.Idle) }
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
     var updateMessage by remember { mutableStateOf("") }
@@ -76,246 +62,598 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     Scaffold(
+        containerColor = colors.background,
         topBar = {
             TopAppBar(
-                title = { Text("Settings") },
+                title = {
+                    Column {
+                        Text(
+                            "Settings",
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Customize your experience",
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(
+                            Icons.Default.ArrowBack,
+                            contentDescription = "Back"
+                        )
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = colors.background
+                )
             )
         }
     ) { padding ->
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(20.dp)
-                .verticalScroll(androidx.compose.foundation.rememberScrollState())
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 30.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+
+            Spacer(Modifier.height(4.dp))
+
+            // APPEARANCE AND PREFERENCES
+
+            SettingsSection(
+                title = "Preferences",
+                subtitle = "Control how your downloads work",
+                icon = Icons.Default.Tune
             ) {
-                Column(Modifier.padding(20.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Dark theme", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.weight(1f))
-                        Switch(
-                            checked = dark,
-                            onCheckedChange = { value ->
-                                dark = value
-                                settings.setDarkTheme(value)
+
+                // Dark theme
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Dark theme",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "Use a darker appearance",
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+
+                    Switch(
+                        checked = dark,
+                        onCheckedChange = {
+                            dark = it
+                            settings.setDarkTheme(it)
+                        }
+                    )
+                }
+
+                SettingsDivider()
+
+                // Default quality
+
+                SettingsLabel(
+                    title = "Default video quality",
+                    subtitle = "Example: best, 1080p, 720p"
+                )
+
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = quality,
+                    onValueChange = {
+                        quality = it
+                        settings.setDefaultQuality(it)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("best") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                SettingsDivider()
+
+                // Audio format
+
+                SettingsLabel(
+                    title = "Default audio format",
+                    subtitle = "Choose your preferred audio format"
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("mp3", "m4a", "wav").forEach { format ->
+
+                        val selected = audio.equals(
+                            format,
+                            ignoreCase = true
+                        )
+
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                audio = format
+                                settings.setDefaultAudioFormat(format)
+                            },
+                            label = {
+                                Text(format.uppercase())
                             }
                         )
                     }
-                    Spacer(Modifier.height(16.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Default quality", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.weight(1f))
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = quality,
-                        onValueChange = { quality = it; settings.setDefaultQuality(it) },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("best") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Default audio format", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.weight(1f))
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = audio,
-                        onValueChange = { audio = it; settings.setDefaultAudioFormat(it) },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("mp3") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Max simultaneous downloads", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.weight(1f))
-                    }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = maxConcurrent,
-                        onValueChange = { maxConcurrent = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("2") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp)
-                    )
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = audio,
+                    onValueChange = {
+                        audio = it
+                        settings.setDefaultAudioFormat(it)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("mp3") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                SettingsDivider()
+
+                // Concurrent downloads
+
+                SettingsLabel(
+                    title = "Simultaneous downloads",
+                    subtitle = "Maximum number of downloads at once"
+                )
+
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = maxConcurrent,
+                    onValueChange = {
+                        maxConcurrent = it.filter { char ->
+                            char.isDigit()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = { Text("2") },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Number
+                    ),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                Button(
+                    onClick = {
+                        settings.setMaxConcurrentDownloads(
+                            maxConcurrent.toIntOrNull() ?: 2
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text("Save preferences")
+                }
+            }
+
+            // COOKIES
+
+            SettingsSection(
+                title = "Cookies",
+                subtitle = "For sign-in and restricted videos",
+                icon = Icons.Default.Cookie
+            ) {
+
+                Text(
+                    "Paste your YouTube/Netscape cookie text here so sign-in or age-restricted videos can work.",
+                    fontSize = 13.sp,
+                    color = colors.onSurfaceVariant,
+                    lineHeight = 19.sp
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = cookies,
+                    onValueChange = { cookies = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(145.dp),
+                    placeholder = {
+                        Text("# Netscape HTTP Cookie File...")
+                    },
+                    maxLines = 8,
+                    shape = RoundedCornerShape(14.dp)
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+
                     Button(
                         onClick = {
-                            settings.setMaxConcurrentDownloads(maxConcurrent.toIntOrNull() ?: 2)
-                        },
-                        modifier = Modifier.align(Alignment.Start),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Save preferences")
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(20.dp))
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-            ) {
-                Column(Modifier.padding(20.dp)) {
-                    Text("Cookies (Netscape format)", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Paste your YouTube/Netscape cookie text here so sign-in/age-restricted videos work.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = cookies,
-                        onValueChange = { cookies = it },
-                        modifier = Modifier.fillMaxWidth().height(120.dp),
-                        placeholder = { Text("# Netscape HTTP Cookie File...") },
-                        keyboardOptions = KeyboardOptions.Default,
-                        maxLines = 8,
-                        shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Row {
-                        Button(
-                            onClick = {
-                                val result = engine.setCookies(cookies)
-                                result.onSuccess {
-                                    cookies = ""
-                                }
-                                // ignore failure for now
-                            },
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Save cookies")
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = {
-                                // clear
+                            val result = engine.setCookies(cookies)
+                            result.onSuccess {
                                 cookies = ""
-                                engine.setCookies("").onSuccess {}
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Save cookies")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            cookies = ""
+                            engine.setCookies("").onSuccess {}
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = colors.error
+                        )
+                    ) {
+                        Text("Clear")
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                val cookieActive = engine.hasCookies()
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (cookieActive) {
+                        colors.primaryContainer
+                    } else {
+                        colors.surfaceVariant
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            if (cookieActive) {
+                                Icons.Default.CheckCircle
+                            } else {
+                                Icons.Default.Info
                             },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.errorContainer
-                            )
+                            contentDescription = null,
+                            tint = if (cookieActive) {
+                                colors.primary
+                            } else {
+                                colors.onSurfaceVariant
+                            }
+                        )
+
+                        Spacer(Modifier.width(9.dp))
+
+                        Text(
+                            "Cookies active: ${if (cookieActive) "Yes" else "No"}",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            // ENGINE AND UPDATES
+
+            SettingsSection(
+                title = "Download engine",
+                subtitle = "yt-dlp version and updates",
+                icon = Icons.Default.SystemUpdate
+            ) {
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Installed version",
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            "Current yt-dlp engine",
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.primaryContainer
+                    ) {
+                        Text(
+                            engine.version() ?: "bundled",
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 8.dp
+                            ),
+                            color = colors.primary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                SettingsDivider()
+
+                Button(
+                    onClick = {
+                        updateStage = UpdateStage.Checking
+                        updateMessage = ""
+
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                YtDlpUpdateManager(
+                                    context,
+                                    engine.version()
+                                ).checkForUpdates()
+                            }
+
+                            result.onSuccess { info ->
+                                updateInfo = info
+
+                                updateStage =
+                                    if (info.hasUpdate) {
+                                        UpdateStage.Available
+                                    } else {
+                                        UpdateStage.Idle
+                                    }
+
+                                updateMessage =
+                                    if (info.hasUpdate) {
+                                        "Update available: ${info.latestVersion}"
+                                    } else {
+                                        "yt-dlp is up to date (${info.latestVersion})"
+                                    }
+                            }.onFailure {
+                                updateStage = UpdateStage.Error
+                                updateMessage =
+                                    "Update check failed: ${it.message}"
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    enabled = updateStage != UpdateStage.Checking &&
+                            updateStage != UpdateStage.Downloading
+                ) {
+                    Text("Check for updates")
+                }
+
+                if (updateStage == UpdateStage.Checking) {
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (updateStage == UpdateStage.Available &&
+                    updateInfo != null
+                ) {
+                    val info = updateInfo!!
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.primaryContainer.copy(alpha = 0.6f)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp)
                         ) {
-                            Text("Clear")
+                            Text(
+                                "New version available",
+                                fontWeight = FontWeight.Bold,
+                                color = colors.primary
+                            )
+
+                            Spacer(Modifier.height(5.dp))
+
+                            Text(
+                                "Latest: ${info.latestVersion}",
+                                fontSize = 13.sp
+                            )
+
+                            Text(
+                                "Installed: ${engine.version() ?: "?"}",
+                                fontSize = 13.sp,
+                                color = colors.onSurfaceVariant
+                            )
                         }
                     }
-                    Spacer(Modifier.height(8.dp))
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Button(
+                        onClick = {
+                            val url = info.downloadUrl
+                                ?: return@Button
+
+                            updateStage = UpdateStage.Downloading
+                            updateMessage = "Downloading update..."
+
+                            scope.launch {
+                                val mgr = YtDlpUpdateManager(
+                                    context,
+                                    engine.version()
+                                )
+
+                                val dl = withContext(Dispatchers.IO) {
+                                    mgr.downloadUpdate(
+                                        url,
+                                        info.checksumUrl
+                                    )
+                                }
+
+                                dl.onSuccess { file ->
+                                    updateMessage = "Installing update..."
+
+                                    val inst = mgr.install(
+                                        file,
+                                        info.latestVersion
+                                    )
+
+                                    inst.onSuccess {
+                                        updateStage = UpdateStage.Done
+                                        updateMessage =
+                                            "yt-dlp updated to ${info.latestVersion}. Restart app to use new version."
+                                    }.onFailure {
+                                        updateStage = UpdateStage.Error
+                                        updateMessage =
+                                            "Install failed (previous version kept): ${it.message}"
+                                    }
+
+                                }.onFailure {
+                                    updateStage = UpdateStage.Error
+                                    updateMessage =
+                                        "Download/verification failed: ${it.message}"
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        enabled = updateStage != UpdateStage.Downloading
+                    ) {
+                        Text("Download & install")
+                    }
+                }
+
+                if (updateStage == UpdateStage.Downloading) {
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (updateMessage.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
                     Text(
-                        "Cookies active: ${if (engine.hasCookies()) "yes" else "no"}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        updateMessage,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = if (updateStage == UpdateStage.Error) {
+                            colors.error
+                        } else {
+                            colors.onSurfaceVariant
+                        }
                     )
                 }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-            ) {
-                Column(Modifier.padding(20.dp)) {
-                    Text("Engine", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("yt-dlp version", style = MaterialTheme.typography.bodyMedium)
-                        Spacer(Modifier.weight(1f))
-                        Text(engine.version() ?: "bundled", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+@Composable
+private fun SettingsSection(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = colors.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.primaryContainer,
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = colors.primary
+                        )
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Row {
-                        Button(
-                            onClick = {
-                                updateStage = UpdateStage.Checking
-                                updateMessage = ""
-                                scope.launch {
-                                    val result = withContext(Dispatchers.IO) {
-                                        YtDlpUpdateManager(context, engine.version()).checkForUpdates()
-                                    }
-                                    result.onSuccess { info ->
-                                        updateInfo = info
-                                        updateStage = if (info.hasUpdate) UpdateStage.Available else UpdateStage.Idle
-                                        updateMessage = if (info.hasUpdate) "Update available: ${info.latestVersion}" else "yt-dlp is up to date (${info.latestVersion})"
-                                    }.onFailure {
-                                        updateStage = UpdateStage.Error
-                                        updateMessage = "Update check failed: ${it.message}"
-                                    }
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Check for updates")
-                        }
-                        if (updateStage == UpdateStage.Checking) {
-                            Spacer(Modifier.width(8.dp))
-                            androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(16.dp))
-                        }
-                    }
-                    if (updateStage == UpdateStage.Available && updateInfo != null) {
-                        Spacer(Modifier.height(8.dp))
-                        Text("Latest: ${updateInfo!!.latestVersion}  (installed: ${engine.version() ?: "?"})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                        Button(
-                            onClick = {
-                                val info = updateInfo ?: return@Button
-                                val url = info.downloadUrl ?: return@Button
-                                updateStage = UpdateStage.Downloading
-                                updateMessage = "Downloading update..."
-                                scope.launch {
-                                    val mgr = YtDlpUpdateManager(context, engine.version())
-                                    val dl = withContext(Dispatchers.IO) {
-                                        mgr.downloadUpdate(url, info.checksumUrl)
-                                    }
-                                    dl.onSuccess { file ->
-                                        updateMessage = "Installing update..."
-                                        val inst = mgr.install(file, info.latestVersion)
-                                        inst.onSuccess {
-                                            updateStage = UpdateStage.Done
-                                            updateMessage = "yt-dlp updated to ${info.latestVersion}. Restart app to use new version."
-                                        }.onFailure {
-                                            updateStage = UpdateStage.Error
-                                            updateMessage = "Install failed (previous version kept): ${it.message}"
-                                        }
-                                    }.onFailure {
-                                        updateStage = UpdateStage.Error
-                                        updateMessage = "Download/verification failed: ${it.message}"
-                                    }
-                                }
-                            },
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Download & install")
-                        }
-                    }
-                    if (updateMessage.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(updateMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                }
+
+                Spacer(Modifier.width(12.dp))
+
+                Column {
+                    Text(
+                        title,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onSurface
+                    )
+                    Text(
+                        subtitle,
+                        fontSize = 12.sp,
+                        color = colors.onSurfaceVariant
+                    )
                 }
             }
 
-            Spacer(Modifier.height(40.dp))
+            Spacer(Modifier.height(16.dp))
+
+            content()
         }
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    Divider(
+        modifier = Modifier.padding(vertical = 14.dp),
+        color = MaterialTheme.colorScheme.outlineVariant
+    )
+}
+
+@Composable
+private fun SettingsLabel(
+    title: String,
+    subtitle: String
+) {
+    Column {
+        Text(
+            title,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            subtitle,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }

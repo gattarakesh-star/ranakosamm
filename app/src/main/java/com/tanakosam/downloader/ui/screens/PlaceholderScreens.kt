@@ -1,45 +1,26 @@
 package com.tanakosam.downloader.ui.screens
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.outlined.Cancel
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadStatus
 import com.tanakosam.downloader.ui.common.formatBytes
@@ -47,124 +28,139 @@ import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SimpleScaffoldScreen(
-    title: String,
-    onBack: () -> Unit,
-    content: @Composable () -> Unit
-) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(title) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(20.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.Top
-        ) {
-            content()
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
 fun DownloadsScreen(onBack: () -> Unit) {
+
     val tasks by DownloadManager.tasks.collectAsState()
     val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+
     Scaffold(
+        containerColor = colors.background,
         topBar = {
             TopAppBar(
-                title = { Text("Downloads") },
+                title = {
+                    Column {
+                        Text(
+                            "Downloads",
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "${tasks.size} download tasks",
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(
+                            Icons.Default.ArrowBack,
+                            contentDescription = "Back"
+                        )
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = colors.background
+                )
             )
         }
     ) { padding ->
+
         if (tasks.isEmpty()) {
-            Column(Modifier.fillMaxSize().padding(padding).padding(20.dp)) {
-                EmptyStateCard(
-                    icon = { Icon(Icons.Outlined.Download, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                    title = "No downloads yet",
-                    body = "Downloads you start will appear here with progress, speed, and controls."
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
             ) {
-                items(tasks, key = { it.id }) { task ->
-                    val outputSize = remember(task.outputPath, task.status) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(28.dp),
+                        color = colors.primaryContainer,
+                        modifier = Modifier.size(100.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(48.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(22.dp))
+
+                    Text(
+                        "No downloads yet",
+                        fontSize = 21.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Text(
+                        "Your downloads will appear here. Start by analyzing a video and choosing your preferred quality.",
+                        fontSize = 14.sp,
+                        color = colors.onSurfaceVariant,
+                        lineHeight = 21.sp
+                    )
+                }
+            }
+
+        } else {
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+                contentPadding = PaddingValues(
+                    horizontal = 18.dp,
+                    vertical = 14.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+
+                items(
+                    items = tasks,
+                    key = { it.id }
+                ) { task ->
+
+                    val outputSize = remember(
+                        task.outputPath,
+                        task.status
+                    ) {
                         if (task.status == DownloadStatus.COMPLETED) {
-                            outputFileSizeBytes(context, task.outputPath)
+                            outputFileSizeBytes(
+                                context,
+                                task.outputPath
+                            )
                         } else {
                             null
                         }
                     }
-                    Card(
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                    ) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text(task.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(4.dp))
-                            Text(task.formatLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Spacer(Modifier.height(10.dp))
-                            if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED) {
-                                LinearProgressIndicator(
-                                    progress = (task.progress / 100f).coerceIn(0f, 1f),
-                                    modifier = Modifier.fillMaxWidth().height(6.dp),
-                                )
-                                Spacer(Modifier.height(8.dp))
-                            }
-                            val statusLine = when (task.status) {
-                                DownloadStatus.QUEUED -> "Queued"
-                                DownloadStatus.RUNNING -> "${task.progress.toInt()}% • ${task.speed.ifBlank { "downloading" }} • ETA ${task.eta.ifBlank { "--" }}"
-                                DownloadStatus.COMPLETED -> if (outputSize != null && outputSize > 0) {
-                                    "Completed • ${formatBytes(outputSize)}"
-                                } else {
-                                    "Completed"
-                                }
-                                DownloadStatus.FAILED -> "Failed: ${task.error.orEmpty()}"
-                                DownloadStatus.CANCELED -> "Canceled"
-                                DownloadStatus.PAUSED -> "Paused"
-                            }
-                            Text(statusLine, style = MaterialTheme.typography.bodyMedium, color = if (task.status == DownloadStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                            if (!task.outputPath.isNullOrBlank() && task.status == DownloadStatus.COMPLETED) {
-                                Spacer(Modifier.height(4.dp))
-                                Text(task.outputPath, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Row {
-                                if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED) {
-                                    IconButton(onClick = { DownloadManager.cancel(task.id) }) {
-                                        Icon(Icons.Outlined.Cancel, contentDescription = "Cancel")
-                                    }
-                                }
-                                if (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELED) {
-                                    IconButton(onClick = { DownloadManager.retry(context, task.id) }) {
-                                        Icon(Icons.Outlined.Refresh, contentDescription = "Retry")
-                                    }
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Retry", modifier = Modifier.align(Alignment.CenterVertically), color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
+
+                    DownloadTaskCard(
+                        title = task.title,
+                        format = task.formatLabel,
+                        status = task.status,
+                        progress = task.progress,
+                        speed = task.speed,
+                        eta = task.eta,
+                        error = task.error,
+                        outputPath = task.outputPath,
+                        outputSize = outputSize,
+                        onCancel = {
+                            DownloadManager.cancel(task.id)
+                        },
+                        onRetry = {
+                            DownloadManager.retry(context, task.id)
                         }
-                    }
+                    )
                 }
             }
         }
@@ -172,47 +168,193 @@ fun DownloadsScreen(onBack: () -> Unit) {
 }
 
 @Composable
-fun HistoryScreen(onBack: () -> Unit) {
-    SimpleScaffoldScreen(title = "History", onBack = onBack) {
-        EmptyStateCard(
-            icon = { Icon(Icons.Outlined.History, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-            title = "History coming next",
-            body = "Completed downloads will be saved here (Room) in the next stage."
-        )
-    }
-}
-
-@Composable
-fun SettingsScreen(onBack: () -> Unit) {
-    SimpleScaffoldScreen(title = "Settings", onBack = onBack) {
-        EmptyStateCard(
-            icon = { Icon(Icons.Outlined.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-            title = "Settings coming next",
-            body = "Download location, quality, theme, notifications, and yt-dlp updates will be configured here."
-        )
-    }
-}
-
-@Composable
-private fun EmptyStateCard(
-    icon: @Composable () -> Unit,
+private fun DownloadTaskCard(
     title: String,
-    body: String
+    format: String,
+    status: DownloadStatus,
+    progress: Float,
+    speed: String,
+    eta: String,
+    error: String?,
+    outputPath: String?,
+    outputSize: Long?,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
+
+    val isActive = status == DownloadStatus.RUNNING ||
+            status == DownloadStatus.QUEUED
+
+    val statusColor = when (status) {
+        DownloadStatus.COMPLETED -> colors.primary
+        DownloadStatus.FAILED -> colors.error
+        DownloadStatus.CANCELED -> colors.onSurfaceVariant
+        else -> colors.secondary
+    }
+
+    val statusText = when (status) {
+        DownloadStatus.QUEUED -> "Waiting in queue"
+
+        DownloadStatus.RUNNING ->
+            "${progress.toInt()}% • ${speed.ifBlank { "Downloading" }} • ETA ${eta.ifBlank { "--" }}"
+
+        DownloadStatus.COMPLETED ->
+            if (outputSize != null && outputSize > 0) {
+                "Completed • ${formatBytes(outputSize)}"
+            } else {
+                "Completed"
+            }
+
+        DownloadStatus.FAILED ->
+            "Failed: ${error.orEmpty()}"
+
+        DownloadStatus.CANCELED -> "Download canceled"
+
+        DownloadStatus.PAUSED -> "Paused"
+    }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+        colors = CardDefaults.cardColors(
+            containerColor = colors.surface
+        ),
+        elevation = CardDefaults.cardElevation(
+            defaultElevation = 2.dp
+        )
     ) {
         Column(
-            modifier = Modifier.padding(24.dp),
-            horizontalAlignment = Alignment.Start
+            modifier = Modifier.padding(17.dp)
         ) {
-            icon()
-            Spacer(Modifier.height(12.dp))
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(6.dp))
-            Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            Row(
+                verticalAlignment = Alignment.Top
+            ) {
+
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.primaryContainer,
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            when (status) {
+                                DownloadStatus.COMPLETED ->
+                                    Icons.Default.CheckCircle
+
+                                DownloadStatus.FAILED ->
+                                    Icons.Default.ErrorOutline
+
+                                DownloadStatus.RUNNING ->
+                                    Icons.Default.Download
+
+                                else ->
+                                    Icons.Default.Schedule
+                            },
+                            contentDescription = null,
+                            tint = colors.primary
+                        )
+                    }
+                }
+
+                Spacer(Modifier.width(12.dp))
+
+                Column(
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        title,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    Spacer(Modifier.height(4.dp))
+
+                    Text(
+                        format,
+                        fontSize = 12.sp,
+                        color = colors.onSurfaceVariant
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            if (isActive) {
+                LinearProgressIndicator(
+                    progress = (progress / 100f).coerceIn(0f, 1f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(7.dp),
+                    color = colors.primary,
+                    trackColor = colors.surfaceVariant
+                )
+
+                Spacer(Modifier.height(10.dp))
+            }
+
+            Text(
+                statusText,
+                fontSize = 12.sp,
+                color = statusColor,
+                lineHeight = 18.sp
+            )
+
+            if (status == DownloadStatus.COMPLETED &&
+                !outputPath.isNullOrBlank()
+            ) {
+                Spacer(Modifier.height(8.dp))
+
+                Text(
+                    outputPath,
+                    fontSize = 11.sp,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (isActive ||
+                status == DownloadStatus.FAILED ||
+                status == DownloadStatus.CANCELED
+            ) {
+                Spacer(Modifier.height(10.dp))
+
+                Divider(color = colors.outlineVariant)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isActive) {
+                        TextButton(onClick = onCancel) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text("Cancel")
+                        }
+                    }
+
+                    if (status == DownloadStatus.FAILED ||
+                        status == DownloadStatus.CANCELED
+                    ) {
+                        TextButton(onClick = onRetry) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text("Retry")
+                        }
+                    }
+                }
+            }
         }
     }
 }

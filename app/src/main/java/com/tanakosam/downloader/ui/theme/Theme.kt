@@ -14,31 +14,67 @@ import androidx.compose.ui.platform.LocalContext
 private val DarkColorScheme = darkColorScheme(
     primary = Teal500,
     onPrimary = Color(0xFF003731),
+
     primaryContainer = Teal900,
     onPrimaryContainer = Teal100,
+
     secondary = Color(0xFFB1CCC8),
+    onSecondary = Color(0xFF1B3531),
+
     background = Slate900,
-    onBackground = Color(0xFFE6EEF5),
+    onBackground = DarkTextPrimary,
+
     surface = Slate800,
-    onSurface = Color(0xFFE6EEF5),
-    surfaceVariant = Color(0xFF334155),
-    onSurfaceVariant = Color(0xFFCBD5E1),
-    error = Red500
+    onSurface = DarkTextPrimary,
+
+    surfaceVariant = DarkSurfaceVariant,
+    onSurfaceVariant = DarkTextSecondary,
+
+    error = Red500,
+    onError = Color.White,
+
+    errorContainer = Color(0xFF7F1D1D),
+    onErrorContainer = Color(0xFFFEE2E2),
+
+    outline = DarkOutline,
+    outlineVariant = Color(0xFF475569),
+
+    inverseSurface = Color(0xFFE2E8F0),
+    inverseOnSurface = Slate900,
+    inversePrimary = Teal700
 )
 
 private val LightColorScheme = lightColorScheme(
     primary = Teal700,
     onPrimary = Color.White,
+
     primaryContainer = Teal100,
     onPrimaryContainer = Teal900,
+
     secondary = Color(0xFF4A6360),
+    onSecondary = Color.White,
+
     background = Slate50,
-    onBackground = Color(0xFF191C1C),
+    onBackground = LightTextPrimary,
+
     surface = Color.White,
-    onSurface = Color(0xFF191C1C),
+    onSurface = LightTextPrimary,
+
     surfaceVariant = Slate100,
-    onSurfaceVariant = Color(0xFF475569),
-    error = Red500
+    onSurfaceVariant = LightTextSecondary,
+
+    error = Red500,
+    onError = Color.White,
+
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF991B1B),
+
+    outline = LightOutline,
+    outlineVariant = Color(0xFFE2E8F0),
+
+    inverseSurface = Slate800,
+    inverseOnSurface = Color(0xFFE6EEF5),
+    inversePrimary = Teal500
 )
 
 @Composable
@@ -50,9 +86,16 @@ fun TanaKosamTheme(
     val colorScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+
+            if (darkTheme) {
+                dynamicDarkColorScheme(context)
+            } else {
+                dynamicLightColorScheme(context)
+            }
         }
+
         darkTheme -> DarkColorScheme
+
         else -> LightColorScheme
     }
 
