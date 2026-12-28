@@ -19,6 +19,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 import kotlin.io.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -31,7 +32,9 @@ import kotlinx.coroutines.withContext
 class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     private val initMutex = Mutex()
+    private val toolsMutex = Mutex()
     @Volatile private var initialized = false
+    @Volatile private var toolsReady = false
     @Volatile private var aria2cReady = false
     private val cookiesFile: File = File(appContext.filesDir, "ytdlp_cookies.txt")
     private val versionMarkerFile: File = File(appContext.filesDir, "ytdlp_version.txt")
@@ -61,12 +64,30 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         versionMarkerFile.takeIf { it.exists() }?.readText()?.trim()?.takeIf { it.isNotEmpty() }
     }.getOrNull()
 
-    override suspend fun initialize(): Result<Unit> = withContext(Dispatchers.IO) {
+    private suspend fun ensureCoreInitialized() {
+        if (initialized) return
         initMutex.withLock {
-            if (initialized) return@withContext Result.success(Unit)
-            runCatching {
-                YoutubeDL.getInstance().init(appContext)
-                installBundledYtDlpIfNeeded()
+            if (initialized) return
+            YoutubeDL.getInstance().init(appContext)
+            installBundledYtDlpIfNeeded()
+            initialized = true
+            Log.i(
+                TAG,
+                "Engine initialized. yt-dlp=${version()} (${installedYtDlpFile.length()} bytes), " +
+                    "js=${jsRuntimeFile.absolutePath} exists=${jsRuntimeFile.exists()}"
+            )
+        }
+    }
+
+    /**
+     * FFmpeg and aria2c are only needed for downloads. Initializing them separately keeps the
+     * first link analysis from waiting on download tooling during app startup.
+     */
+    private suspend fun ensureDownloadTools() {
+        if (toolsReady) return
+        toolsMutex.withLock {
+            if (toolsReady) return
+            withContext(Dispatchers.IO) {
                 FFmpeg.getInstance().init(appContext)
                 runCatching { Aria2c.getInstance().init(appContext) }
                     .onSuccess { aria2cReady = true }
@@ -74,17 +95,19 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                         aria2cReady = false
                         Log.w(TAG, "aria2c init failed; built-in downloader will be used", it)
                     }
-                initialized = true
-                Log.i(
-                    TAG,
-                    "Engine initialized. yt-dlp=${version()} (${installedYtDlpFile.length()} bytes), " +
-                        "js=${jsRuntimeFile.absolutePath} exists=${jsRuntimeFile.exists()}, " +
-                        "aria2c=$aria2cReady"
-                )
-                Unit
-            }.onFailure {
-                Log.e(TAG, "Engine init failed", it)
+                toolsReady = true
+                Log.i(TAG, "Download tools ready (aria2c=$aria2cReady)")
             }
+        }
+    }
+
+    override suspend fun initialize(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized()
+            ensureDownloadTools()
+            Unit
+        }.onFailure {
+            Log.e(TAG, "Engine init failed", it)
         }
     }
 
@@ -134,10 +157,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         val cacheKey = "$cleanUrl|${defaultAudioFormat()}"
         cacheGet(cacheKey)?.let { return@withContext Result.success(it) }
         runCatching {
-            if (!initialized) {
-                val init = initialize()
-                init.getOrThrow()
-            }
+            if (!initialized) ensureCoreInitialized()
             if (isSitePlaylistUrl(cleanUrl)) {
                 return@runCatching analyzePlaylist(cleanUrl)
             }
@@ -230,6 +250,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         request.addOption("--dump-single-json")
         request.addOption("--skip-download")
         request.addOption("--no-warnings")
+        request.addOption("--socket-timeout", ANALYSIS_SOCKET_TIMEOUT)
+        request.addOption("--extractor-retries", ANALYSIS_EXTRACTOR_RETRIES)
         addCookies(request)
         addJsRuntime(request)
         val response = YoutubeDL.getInstance().execute(request, "analyze-playlist-${System.nanoTime()}")
@@ -447,14 +469,61 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     }
 
     private fun fetchInfo(targetUrl: String): VideoInfo {
+        val fastYouTube = isYouTubeUrl(targetUrl) && !hasCookies()
+        if (!fastYouTube) {
+            return YoutubeDL.getInstance().getInfo(buildInfoRequest(targetUrl, fastYouTube = false))
+        }
+        val fast = runCatching {
+            YoutubeDL.getInstance().getInfo(buildInfoRequest(targetUrl, fastYouTube = true))
+        }
+        val fastInfo = fast.getOrNull()
+        if (fastInfo != null && hasPlayableFormats(fastInfo)) return fastInfo
+        val error = fast.exceptionOrNull()
+        if (error != null && !isFormatAvailabilityError(error)) throw error
+        Log.i(TAG, "Fast YouTube extraction had no usable formats; retrying with full extraction")
+        return YoutubeDL.getInstance().getInfo(buildInfoRequest(targetUrl, fastYouTube = false))
+    }
+
+    private fun buildInfoRequest(targetUrl: String, fastYouTube: Boolean): YoutubeDLRequest {
         val request = YoutubeDLRequest(targetUrl)
         request.addOption("--dump-single-json")
         request.addOption("--no-playlist")
         request.addOption("--no-warnings")
         request.addOption("--skip-download")
+        request.addOption("--socket-timeout", ANALYSIS_SOCKET_TIMEOUT)
+        request.addOption("--extractor-retries", ANALYSIS_EXTRACTOR_RETRIES)
         addCookies(request)
-        addJsRuntime(request)
-        return YoutubeDL.getInstance().getInfo(request)
+        if (fastYouTube) {
+            // Without this explicit client, merely having the bundled JS runtime available
+            // makes yt-dlp try tv_samsung + a JS challenge chain first (15s+). The visionos
+            // client needs no JS and returns all direct formats; HLS/DASH manifests are
+            // skipped because those duplicate the direct HTTPS streams.
+            request.addOption("--extractor-args", YOUTUBE_FAST_EXTRACTOR_ARGS)
+        } else {
+            addJsRuntime(request)
+        }
+        return request
+    }
+
+    private fun hasPlayableFormats(info: VideoInfo): Boolean =
+        info.formats.orEmpty().any { f ->
+            (codecValue(f.vcodec) != null || codecValue(f.acodec) != null) &&
+                !f.url.isNullOrBlank()
+        }
+
+    private fun isFormatAvailabilityError(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        val seen = HashSet<Throwable>()
+        while (cur != null && seen.add(cur)) {
+            val msg = cur.message.orEmpty().lowercase(Locale.US)
+            if (msg.contains("requested format is not available") ||
+                msg.contains("only images are available") ||
+                msg.contains("no video formats found") ||
+                msg.contains("no formats found")
+            ) return true
+            cur = cur.cause
+        }
+        return false
     }
 
     /**
@@ -519,11 +588,18 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         onProgress: (DownloadProgress) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            if (!initialized) {
-                initialize().getOrThrow()
-            }
+            ensureCoreInitialized()
+            ensureDownloadTools()
             addCookies(request)
-            addJsRuntime(request)
+            val command = runCatching { request.buildCommand() }.getOrDefault(emptyList())
+            val fastYouTube = !hasCookies() && command.any { isYouTubeUrl(it) }
+            if (fastYouTube) {
+                // Use the same fast client that produced the chosen format ids during analysis,
+                // and avoid yt-dlp's slow JS-client fallback chain on every download start.
+                request.addOption("--extractor-args", YOUTUBE_DOWNLOAD_EXTRACTOR_ARGS)
+            } else {
+                addJsRuntime(request)
+            }
             val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
                 val text = line ?: ""
                 // aria2c summary lines carry their own ETA ("ETA:9s" / "ETA:1m20s");
@@ -1168,15 +1244,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     }
 
     private fun probeUrl(mediaUrl: String, headers: Map<String, String>?): Long? = runCatching {
-        val head = openMediaConnection(mediaUrl, headers, "HEAD")
-        try {
-            if (head.responseCode in 200..299) {
-                val len = head.contentLengthLong
-                if (len > 0) return@runCatching len
-            }
-        } finally {
-            head.disconnect()
-        }
+        // A single ranged GET returns the total size via Content-Range on most CDNs and avoids
+        // wasting a round trip on servers that reject HEAD or omit Content-Length on it.
         val get = openMediaConnection(mediaUrl, headers, "GET")
         get.setRequestProperty("Range", "bytes=0-0")
         try {
@@ -1188,11 +1257,21 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 val len = get.contentLengthLong
                 if (code == 200 && len > 0) return@runCatching len
             }
-            null
         } finally {
             runCatching { get.inputStream?.close() }
             get.disconnect()
         }
+        // Fallback for servers that answer HEAD with Content-Length but not a ranged GET.
+        val head = openMediaConnection(mediaUrl, headers, "HEAD")
+        try {
+            if (head.responseCode in 200..299) {
+                val len = head.contentLengthLong
+                if (len > 0) return@runCatching len
+            }
+        } finally {
+            head.disconnect()
+        }
+        null
     }.getOrNull()
 
     private fun codecValue(codec: String?): String? =
@@ -1227,7 +1306,19 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         return ext in VIDEO_EXTS || (ext == null && heightOf(f) != null)
     }
 
-    private fun heightOf(f: VideoFormat): Int? = f.height.takeIf { it > 0 }
+    private fun heightOf(f: VideoFormat): Int? {
+        val actual = f.height.takeIf { it > 0 }
+        // Some YouTube clients (visionos) report cropped display heights (e.g. 1072 for
+        // 1080p, 2068 for 2160p) while format_note still carries the standard label. Prefer
+        // the standard label when it is close to the reported height so options read
+        // "1080p"/"2160p" and 4K options still trigger.
+        val noteHeight = RESOLUTION_NOTE.find(f.formatNote.orEmpty())
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+        if (noteHeight != null && (actual == null || abs(noteHeight - actual) <= maxOf(40, actual / 10))) {
+            return noteHeight
+        }
+        return actual
+    }
 
     private fun effectiveExt(f: VideoFormat): String? {
         val direct = f.ext?.lowercase(Locale.US)?.takeIf { it.isNotBlank() && it != "none" }
@@ -1282,10 +1373,17 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         }
     }
 
-    /** Prefers direct m4a/AAC audio (merges cleanly into MP4), then highest bitrate. */
+    /** True for the video's original/default audio track (yt-dlp marks it in format_note). */
+    private fun isOriginalAudio(f: VideoFormat): Boolean {
+        val note = f.formatNote.orEmpty().lowercase(Locale.US)
+        return note.contains("original") || note.contains("(default)")
+    }
+
+    /** Prefers direct original-language m4a/AAC audio (merges cleanly into MP4), then bitrate. */
     private fun pickBestAudio(candidates: List<VideoFormat>): VideoFormat? =
         candidates.maxWithOrNull(
             compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { if (isOriginalAudio(it)) 1 else 0 }
                 .thenBy { if (effectiveExt(it) == "m4a") 1 else 0 }
                 .thenBy { if (it.tbr > 0) it.tbr else it.abr }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
@@ -1304,10 +1402,11 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
 
-    /** Best WebM (Opus) audio stream, preferring direct streams and highest bitrate. */
+    /** Best WebM (Opus) audio stream, preferring direct original-language tracks then bitrate. */
     private fun pickBestWebmAudio(candidates: List<VideoFormat>): VideoFormat? =
         candidates.filter { isWebm(it) }.maxWithOrNull(
             compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { if (isOriginalAudio(it)) 1 else 0 }
                 .thenBy { if (it.tbr > 0) it.tbr else it.abr }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
@@ -1327,6 +1426,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private fun pickBestOpusAudio(candidates: List<VideoFormat>): VideoFormat? =
         candidates.filter { isOpusCodec(it) }.maxWithOrNull(
             compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { if (isOriginalAudio(it)) 1 else 0 }
                 .thenBy { if (it.tbr > 0) it.tbr else it.abr }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
@@ -1335,6 +1435,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private fun pickBestAacAudio(candidates: List<VideoFormat>): VideoFormat? =
         candidates.filter { isAacCodec(it.acodec) }.maxWithOrNull(
             compareBy<VideoFormat> { if (it.manifestUrl.isNullOrBlank()) 1 else 0 }
+                .thenBy { if (isOriginalAudio(it)) 1 else 0 }
                 .thenBy { if (it.tbr > 0) it.tbr else it.abr }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
@@ -1458,11 +1559,16 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         private const val TAG = "YtDlpEngine"
         const val BUNDLED_YTDLP_VERSION = "2026.12.12"
         private const val BUNDLED_YTDLP_ASSET = "ytdlp"
-        private const val META_CACHE_SIZE = 8
-        private const val META_CACHE_TTL_MS = 10 * 60 * 1000L
-        private const val PROBE_CONNECT_TIMEOUT_MS = 4000
-        private const val PROBE_READ_TIMEOUT_MS = 4000
+        private const val META_CACHE_SIZE = 16
+        private const val META_CACHE_TTL_MS = 30 * 60 * 1000L
+        private const val PROBE_CONNECT_TIMEOUT_MS = 3000
+        private const val PROBE_READ_TIMEOUT_MS = 3000
         private const val PROBE_CACHE_MAX = 400
         private const val UHD_HEIGHT = 2160
+        private const val YOUTUBE_FAST_EXTRACTOR_ARGS = "youtube:player_client=visionos;skip=hls,dash"
+        private const val YOUTUBE_DOWNLOAD_EXTRACTOR_ARGS = "youtube:player_client=visionos"
+        private const val ANALYSIS_SOCKET_TIMEOUT = "10"
+        private const val ANALYSIS_EXTRACTOR_RETRIES = "1"
+        private val RESOLUTION_NOTE = Regex("(\\d{3,4})p")
     }
 }
