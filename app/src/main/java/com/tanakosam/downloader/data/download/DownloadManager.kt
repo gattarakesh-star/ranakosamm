@@ -13,8 +13,11 @@ import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.data.db.AppDatabase
 import com.tanakosam.downloader.data.db.DownloadEntity
 import com.tanakosam.downloader.data.download.service.DownloadService
+import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.DownloadProgress
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.util.concurrent.ConcurrentHashMap
+import org.json.JSONArray
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -38,7 +41,11 @@ import java.util.UUID
 object DownloadManager {
     private const val TAG = "DownloadManager"
     const val THUMBNAIL_FORMAT_ID = "thumbnail"
+    private const val IMAGE_FORMAT_PREFIX = "image:"
+    private const val IMAGES_FORMAT_PREFIX = "images:"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /** Tasks that should be uploaded to Google Drive automatically once the download completes. */
+    private val autoDriveUploadIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
 
@@ -115,7 +122,8 @@ object DownloadManager {
         formatId: String?,
         formatLabel: String,
         isAudioOnly: Boolean,
-        audioFormat: String? = null
+        audioFormat: String? = null,
+        uploadToDrive: Boolean = false
     ): DownloadTask {
         if (!dbReady) init(context)
         val task = DownloadTask(
@@ -128,6 +136,7 @@ object DownloadManager {
             isAudioOnly = isAudioOnly,
             audioFormat = audioFormat
         )
+        if (uploadToDrive) autoDriveUploadIds.add(task.id)
         _tasks.update { listOf(task) + it }
         scope.launch { db.downloadDao().insert(toEntity(task)) }
         scope.launch { runTask(context.applicationContext, task.id) }
@@ -166,6 +175,10 @@ object DownloadManager {
 
             if (current.formatId == THUMBNAIL_FORMAT_ID) {
                 runThumbnailDownload(context, taskId, current)
+                return@withPermit
+            }
+            if (isImageFormat(current.formatId)) {
+                runImageDownload(context, taskId, current)
                 return@withPermit
             }
 
@@ -212,8 +225,10 @@ object DownloadManager {
                             eta = ""
                         )
                     }
+                    triggerAutoDriveUpload(taskId, publicPath)
                 },
                 onFailure = { e ->
+                    autoDriveUploadIds.remove(taskId)
                     val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
                     if (!canceled) {
                         update(taskId) {
@@ -263,6 +278,7 @@ object DownloadManager {
      * Returns flat tokens, e.g. ["-f", "137+140/...", "--merge-output-format", "mp4"].
      */
     fun buildYtDlpFormatArgs(isAudioOnly: Boolean, formatId: String?, audioFormat: String?): List<String> {
+        if (isImageFormat(formatId)) return emptyList()
         if (isAudioOnly) {
             // Audio options carry the exact source stream and the explicit target format:
             //   audiomp3:<id>   -> best audio converted to MP3
@@ -385,8 +401,10 @@ object DownloadManager {
                         eta = ""
                     )
                 }
+                triggerAutoDriveUpload(taskId, path)
             },
             onFailure = { e ->
+                autoDriveUploadIds.remove(taskId)
                 val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
                 if (!canceled) {
                     update(taskId) {
@@ -397,7 +415,113 @@ object DownloadManager {
         )
     }
 
+    // ---- Image-post downloads (Instagram photos) ----------------------------
+
+    private fun isImageFormat(formatId: String?): Boolean =
+        formatId != null && (formatId.startsWith(IMAGE_FORMAT_PREFIX) || formatId.startsWith(IMAGES_FORMAT_PREFIX))
+
+    private fun parseImageUrls(formatId: String?): List<String> {
+        if (formatId == null) return emptyList()
+        return when {
+            formatId.startsWith(IMAGE_FORMAT_PREFIX) ->
+                listOf(formatId.removePrefix(IMAGE_FORMAT_PREFIX)).filter { it.isNotBlank() }
+            formatId.startsWith(IMAGES_FORMAT_PREFIX) -> runCatching {
+                val arr = JSONArray(formatId.removePrefix(IMAGES_FORMAT_PREFIX))
+                (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf { it.isNotBlank() } }
+            }.getOrDefault(emptyList())
+            else -> emptyList()
+        }
+    }
+
+    private suspend fun runImageDownload(context: Context, taskId: String, task: DownloadTask) {
+        val urls = parseImageUrls(task.formatId)
+        if (urls.isEmpty()) {
+            autoDriveUploadIds.remove(taskId)
+            update(taskId) {
+                it.copy(status = DownloadStatus.FAILED, error = "No image link found for this post.")
+            }
+            return
+        }
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val baseTitle = sanitizeFileName(task.title).ifBlank { "instagram_${System.currentTimeMillis()}" }
+                val saved = mutableListOf<String>()
+                for ((index, url) in urls.withIndex()) {
+                    if (_tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED) {
+                        throw RuntimeException("Canceled")
+                    }
+                    val nameBase = if (urls.size > 1) "${baseTitle}_${index + 1}" else baseTitle
+                    val progressBase = index * (100f / urls.size)
+                    val progressSpan = 100f / urls.size
+                    saved += fetchImageFile(
+                        context = context,
+                        taskId = taskId,
+                        nameBase = nameBase,
+                        urlStr = url,
+                        referer = "https://www.instagram.com/",
+                        progressBase = progressBase,
+                        progressSpan = progressSpan
+                    )
+                }
+                saved
+            }
+        }
+        result.fold(
+            onSuccess = { paths ->
+                update(taskId) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        progress = 100f,
+                        outputPath = paths.lastOrNull(),
+                        error = null,
+                        speed = "",
+                        eta = ""
+                    )
+                }
+                paths.lastOrNull()?.let { triggerAutoDriveUpload(taskId, it) }
+            },
+            onFailure = { e ->
+                autoDriveUploadIds.remove(taskId)
+                val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
+                if (!canceled) {
+                    update(taskId) {
+                        it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
+                    }
+                }
+            }
+        )
+    }
+
+    private fun triggerAutoDriveUpload(taskId: String, path: String?) {
+        if (path.isNullOrBlank()) return
+        if (autoDriveUploadIds.remove(taskId)) {
+            DriveManager.upload(taskId, path)
+        }
+    }
+
     private fun fetchThumbnail(context: Context, taskId: String, title: String, urlStr: String): String {
+        val safeTitle = sanitizeFileName(title).ifBlank { "thumbnail" }
+        return fetchImageFile(
+            context = context,
+            taskId = taskId,
+            nameBase = "${safeTitle}_thumbnail",
+            urlStr = urlStr,
+            referer = null,
+            progressBase = 0f,
+            progressSpan = 100f
+        )
+    }
+
+    /** Downloads a single image (thumbnail cover or Instagram photo) into Pictures/TanaKosam. */
+    private fun fetchImageFile(
+        context: Context,
+        taskId: String,
+        nameBase: String,
+        urlStr: String,
+        referer: String?,
+        progressBase: Float,
+        progressSpan: Float
+    ): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15000
             readTimeout = 30000
@@ -407,6 +531,7 @@ object DownloadManager {
                 "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
             )
             setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
         }
         try {
             val code = conn.responseCode
@@ -414,7 +539,7 @@ object DownloadManager {
             val contentType = conn.contentType.orEmpty().lowercase(Locale.US)
             val total = conn.contentLengthLong
             val tmpDir = File(context.cacheDir, "thumbnails").apply { mkdirs() }
-            val tmp = File(tmpDir, "thumb_${taskId}.part")
+            val tmp = File(tmpDir, "img_${taskId}_${System.nanoTime()}.part")
             try {
                 conn.inputStream.use { input ->
                     tmp.outputStream().use { out ->
@@ -441,11 +566,12 @@ object DownloadManager {
                                     lastPct = pct
                                     lastTime = nowMs
                                     lastBytes = done
+                                    val overall = (progressBase + (pct / 100f) * progressSpan).coerceIn(0f, 100f)
                                     update(taskId) { t ->
                                         if (t.status == DownloadStatus.CANCELED) t
                                         else t.copy(
                                             status = DownloadStatus.RUNNING,
-                                            progress = pct.toFloat(),
+                                            progress = overall,
                                             speed = if (speedBps > 0) formatSpeed(speedBps) else t.speed,
                                             eta = if (speedBps > 0) formatEta(((total - done) / speedBps).toLong().coerceAtLeast(0)) else t.eta
                                         )
@@ -463,14 +589,14 @@ object DownloadManager {
             val ext = when {
                 contentType.contains("png") || path.endsWith(".png") -> "png"
                 contentType.contains("webp") || path.endsWith(".webp") -> "webp"
+                contentType.contains("gif") || path.endsWith(".gif") -> "gif"
                 else -> "jpg"
             }
-            val safeTitle = sanitizeFileName(title).ifBlank { "thumbnail" }
             val appDir = File(
                 context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir,
                 "TanaKosam"
             ).apply { mkdirs() }
-            val staged = uniqueFile(appDir, "${safeTitle}_thumbnail.$ext")
+            val staged = uniqueFile(appDir, "$nameBase.$ext")
             if (!tmp.renameTo(staged)) {
                 tmp.copyTo(staged, overwrite = true)
                 tmp.delete()

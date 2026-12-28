@@ -25,7 +25,6 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -60,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,17 +67,29 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.tanakosam.downloader.TanaKosamApp
-import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.download.DownloadManager
+import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
+import com.tanakosam.downloader.ui.common.DriveConnectDialog
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.ui.common.formatBytes
 
 private enum class FormatCategory(val title: String, val subtitle: String) {
     VIDEO_AUDIO("Video + Audio", "Video with sound, one merged file"),
     AUDIO_ONLY("Audio only", "Music / audio track, MP3, M4A or Opus"),
+    IMAGES("Images", "Photos from this post, saved to Pictures/TanaKosam"),
     THUMBNAIL("Thumbnail", "Cover image only")
 }
+
+private data class DriveUploadRequest(
+    val url: String,
+    val title: String,
+    val thumbnail: String?,
+    val formatId: String,
+    val formatLabel: String,
+    val isAudioOnly: Boolean,
+    val audioFormat: String?
+)
 
 private val THUMBNAIL_OPTION = FormatOption(
     formatId = DownloadManager.THUMBNAIL_FORMAT_ID,
@@ -101,15 +113,62 @@ fun DetailsScreen(
 ) {
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val colors = MaterialTheme.colorScheme
     val audioPref = TanaKosamApp.instance.settings.defaultAudioFormat
+    val driveAuth by DriveManager.auth.collectAsState()
 
     var category by remember(url) { mutableStateOf<FormatCategory?>(null) }
     var categoryExpanded by remember { mutableStateOf(false) }
-    var cloudDialogMessage by remember { mutableStateOf<String?>(null) }
+    var pendingDriveUpload by remember { mutableStateOf<DriveUploadRequest?>(null) }
 
     LaunchedEffect(url) {
         vm.load(url)
+    }
+
+    // Once Google sign-in succeeds, automatically start the requested Drive upload.
+    LaunchedEffect(driveAuth, pendingDriveUpload) {
+        val req = pendingDriveUpload
+        if (req != null && driveAuth is DriveAuthState.Success) {
+            pendingDriveUpload = null
+            DownloadManager.enqueue(
+                context = context,
+                url = req.url,
+                title = req.title,
+                thumbnail = req.thumbnail,
+                formatId = req.formatId,
+                formatLabel = req.formatLabel,
+                isAudioOnly = req.isAudioOnly,
+                audioFormat = req.audioFormat,
+                uploadToDrive = true
+            )
+            onOpenDownloads()
+        }
+    }
+
+    fun startDriveUpload(req: DriveUploadRequest) {
+        if (DriveManager.hasConfig()) {
+            DownloadManager.enqueue(
+                context = context,
+                url = req.url,
+                title = req.title,
+                thumbnail = req.thumbnail,
+                formatId = req.formatId,
+                formatLabel = req.formatLabel,
+                isAudioOnly = req.isAudioOnly,
+                audioFormat = req.audioFormat,
+                uploadToDrive = true
+            )
+            onOpenDownloads()
+        } else {
+            // Not connected yet: open the Google Drive sign-in page in the browser and
+            // continue the upload automatically when the user comes back signed in.
+            if (driveAuth is DriveAuthState.Success || driveAuth is DriveAuthState.Error) {
+                DriveManager.resetAuthState()
+            }
+            pendingDriveUpload = req
+            DriveManager.startBrowserAuth()
+        }
     }
 
     Scaffold(
@@ -194,34 +253,17 @@ fun DetailsScreen(
 
                         OutlinedButton(
                             onClick = {
-                                when {
-                                    !DriveManager.hasConfig() -> {
-                                        cloudDialogMessage =
-                                            "Connect Google Drive first in Settings → Google Drive, then try again."
-                                    }
-                                    TanaKosamApp.instance.settings.cloudWorkerUrl.isBlank() -> {
-                                        cloudDialogMessage =
-                                            "Cloud upload is not set up yet. Add the cloud worker URL in Settings → Cloud upload."
-                                    }
-                                    else -> {
-                                        CloudManager.submit(
-                                            context = context,
-                                            url = meta.url,
-                                            title = meta.title,
-                                            thumbnail = meta.thumbnail,
-                                            formatId = selected.formatId,
-                                            formatLabel = selected.label,
-                                            isAudioOnly = selected.isAudioOnly,
-                                            audioFormat = audioFormat,
-                                            sizeHintBytes = if (selected.formatId == DownloadManager.THUMBNAIL_FORMAT_ID) {
-                                                0L
-                                            } else {
-                                                selected.fileSizeBytes ?: 0L
-                                            }
-                                        )
-                                        onOpenDownloads()
-                                    }
-                                }
+                                startDriveUpload(
+                                    DriveUploadRequest(
+                                        url = meta.url,
+                                        title = meta.title,
+                                        thumbnail = meta.thumbnail,
+                                        formatId = selected.formatId,
+                                        formatLabel = selected.label,
+                                        isAudioOnly = selected.isAudioOnly,
+                                        audioFormat = audioFormat
+                                    )
+                                )
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -234,7 +276,7 @@ fun DetailsScreen(
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
-                                "Upload to Google Drive (Cloud)",
+                                "Upload to Google Drive",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -318,6 +360,17 @@ fun DetailsScreen(
 
             state.meta != null -> {
                 val meta = state.meta!!
+                val hasVideoOptions = meta.formats.any { !it.isAudioOnly && !it.isImage }
+                val hasAudioOptions = meta.formats.any { it.isAudioOnly }
+                val hasImageOptions = meta.formats.any { it.isImage }
+                val imageOnlyPost = hasImageOptions && !hasVideoOptions
+                val categories = buildList {
+                    if (hasVideoOptions) add(FormatCategory.VIDEO_AUDIO)
+                    if (hasAudioOptions) add(FormatCategory.AUDIO_ONLY)
+                    if (hasImageOptions) add(FormatCategory.IMAGES)
+                    // Image posts only have photos: skip the duplicate thumbnail option.
+                    if (!imageOnlyPost) add(FormatCategory.THUMBNAIL)
+                }
 
                 LazyColumn(
                     modifier = Modifier
@@ -427,7 +480,11 @@ fun DetailsScreen(
                             Spacer(Modifier.height(5.dp))
 
                             Text(
-                                "Pick a category, then a quality. Every video option includes video + audio in one file.",
+                                if (imageOnlyPost) {
+                                    "Pick the Images category to download the photo(s) from this post."
+                                } else {
+                                    "Pick a category, then a quality. Every video option includes video + audio in one file."
+                                },
                                 fontSize = 13.sp,
                                 color = colors.onSurfaceVariant
                             )
@@ -462,7 +519,7 @@ fun DetailsScreen(
                                     expanded = categoryExpanded,
                                     onDismissRequest = { categoryExpanded = false }
                                 ) {
-                                    FormatCategory.entries.forEach { option ->
+                                    categories.forEach { option ->
                                         DropdownMenuItem(
                                             text = {
                                                 Column {
@@ -497,13 +554,22 @@ fun DetailsScreen(
                                                                 ?.let { vm.selectFormat(it.formatId) }
                                                         }
                                                     }
+                                                    FormatCategory.IMAGES -> {
+                                                        val current = meta.formats.find {
+                                                            it.formatId == state.selectedFormatId
+                                                        }
+                                                        if (current == null || !current.isImage) {
+                                                            meta.formats.firstOrNull { it.isImage }
+                                                                ?.let { vm.selectFormat(it.formatId) }
+                                                        }
+                                                    }
                                                     FormatCategory.VIDEO_AUDIO -> {
                                                         val current = meta.formats.find {
                                                             it.formatId == state.selectedFormatId
                                                         }
-                                                        if (current == null || current.isAudioOnly) {
+                                                        if (current == null || current.isAudioOnly || current.isImage) {
                                                             val videos = meta.formats
-                                                                .filter { !it.isAudioOnly }
+                                                                .filter { !it.isAudioOnly && !it.isImage }
                                                                 .sortedByDescending { it.height ?: 0 }
                                                             (videos.firstOrNull { (it.height ?: 0) <= 1080 }
                                                                 ?: videos.firstOrNull())
@@ -593,8 +659,9 @@ fun DetailsScreen(
                     }
 
                     val visibleFormats = when (category) {
-                        FormatCategory.VIDEO_AUDIO -> meta.formats.filter { !it.isAudioOnly }
+                        FormatCategory.VIDEO_AUDIO -> meta.formats.filter { !it.isAudioOnly && !it.isImage }
                         FormatCategory.AUDIO_ONLY -> meta.formats.filter { it.isAudioOnly }
+                        FormatCategory.IMAGES -> meta.formats.filter { it.isImage }
                         FormatCategory.THUMBNAIL -> emptyList()
                         null -> emptyList()
                     }
@@ -602,10 +669,10 @@ fun DetailsScreen(
                     if (category != null && visibleFormats.isEmpty() && category != FormatCategory.THUMBNAIL) {
                         item {
                             Text(
-                                if (category == FormatCategory.AUDIO_ONLY) {
-                                    "No audio-only options available for this link."
-                                } else {
-                                    "No video + audio options available for this link."
+                                when (category) {
+                                    FormatCategory.AUDIO_ONLY -> "No audio-only options available for this link."
+                                    FormatCategory.IMAGES -> "No images available for this link."
+                                    else -> "No video + audio options available for this link."
                                 },
                                 fontSize = 13.sp,
                                 color = colors.onSurfaceVariant
@@ -618,14 +685,20 @@ fun DetailsScreen(
                             state.selectedFormatId == format.formatId
 
                         val bytes = format.fileSizeBytes
-                        val sizeText = if (bytes != null && bytes > 0) {
-                            if (format.sizeIsEstimate) {
-                                "Size: ≈ ${formatBytes(bytes)} (estimated)"
+                        val sizeText = when {
+                            format.isImage -> if (format.ext == null) {
+                                "Downloads all photos to Pictures/TanaKosam"
                             } else {
-                                "Size: ${formatBytes(bytes)}"
+                                "Photo • saved to Pictures/TanaKosam"
                             }
-                        } else {
-                            "Size: unknown"
+                            bytes != null && bytes > 0 -> {
+                                if (format.sizeIsEstimate) {
+                                    "Size: ≈ ${formatBytes(bytes)} (estimated)"
+                                } else {
+                                    "Size: ${formatBytes(bytes)}"
+                                }
+                            }
+                            else -> "Size: unknown"
                         }
 
                         Card(
@@ -714,7 +787,7 @@ fun DetailsScreen(
                                 Text(
                                     "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
                                         "4K videos also offer MP3 and Opus audio muxed with the video. " +
-                                        "Thumbnails are saved as images in Pictures/TanaKosam.",
+                                        "Thumbnails and Instagram image posts are saved as photos in Pictures/TanaKosam.",
                                     fontSize = 12.sp,
                                     color = colors.onSurfaceVariant,
                                     lineHeight = 18.sp
@@ -727,17 +800,8 @@ fun DetailsScreen(
         }
     }
 
-    cloudDialogMessage?.let { message ->
-        AlertDialog(
-            onDismissRequest = { cloudDialogMessage = null },
-            title = { Text("Cloud upload") },
-            text = { Text(message) },
-            confirmButton = {
-                TextButton(onClick = { cloudDialogMessage = null }) {
-                    Text("OK")
-                }
-            }
-        )
+    if (pendingDriveUpload != null) {
+        DriveConnectDialog(onCancel = { pendingDriveUpload = null })
     }
 }
 

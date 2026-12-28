@@ -136,30 +136,128 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 val init = initialize()
                 init.getOrThrow()
             }
-            try {
-                analyzeWithYtDlp(cleanUrl)
-            } catch (primary: Throwable) {
-                // Fallback for pages yt-dlp cannot parse (Next.js/JS players with embedded
-                // HLS/MP4 URLs, e.g. iplt20.com): sniff the page HTML for a media URL.
-                val sniffed = if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-                    runCatching { sniffer.sniff(cleanUrl) }.getOrNull()
-                } else null
-                val fallback = if (sniffed != null && sniffed.candidates.isNotEmpty()) {
-                    runCatching { analyzeSniffed(cleanUrl, sniffed) }
-                        .onFailure { Log.w(TAG, "sniffed analysis failed: ${it.message}") }
-                        .getOrNull()
-                } else null
-                if (fallback != null) {
-                    Log.i(TAG, "Analyzed $cleanUrl via page stream sniffer (${sniffed?.candidates?.size} candidates)")
-                    fallback
-                } else {
-                    throw primary
+            val isInstagram = InstagramImageExtractor.isInstagramUrl(cleanUrl)
+            val primary = runCatching { analyzeWithYtDlp(cleanUrl) }
+            val primaryMeta = primary.getOrNull()
+            if (primaryMeta != null) {
+                // Instagram photo posts come back from yt-dlp with no real formats
+                // ("There is no video in this post" is raised before this, but keep the
+                // placeholder guard for carousels with only photos). Parse the post's
+                // photos instead.
+                if (isInstagram && looksLikePlaceholderMeta(primaryMeta)) {
+                    val imagesMeta = analyzeInstagramImages(cleanUrl)
+                    if (imagesMeta != null) {
+                        Log.i(TAG, "Analyzed $cleanUrl via Instagram photo extractor (${imagesMeta.formats.size} image options)")
+                        return@runCatching imagesMeta
+                    }
                 }
+                return@runCatching primaryMeta
+            }
+
+            val primaryError = primary.exceptionOrNull() ?: RuntimeException("Failed to analyze this link.")
+            // Instagram image posts / photo carousels: yt-dlp rejects them because there is
+            // no video format. Extract the photos directly from the post page.
+            if (isInstagram) {
+                val imagesMeta = analyzeInstagramImages(cleanUrl)
+                if (imagesMeta != null) {
+                    Log.i(TAG, "Analyzed $cleanUrl via Instagram photo extractor (${imagesMeta.formats.size} image options)")
+                    return@runCatching imagesMeta
+                }
+            }
+
+            // Fallback for pages yt-dlp cannot parse (Next.js/JS players with embedded
+            // HLS/MP4 URLs, e.g. iplt20.com): sniff the page HTML for a media URL.
+            val sniffed = if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
+                runCatching { sniffer.sniff(cleanUrl) }.getOrNull()
+            } else null
+            val fallback = if (sniffed != null && sniffed.candidates.isNotEmpty()) {
+                runCatching { analyzeSniffed(cleanUrl, sniffed) }
+                    .onFailure { Log.w(TAG, "sniffed analysis failed: ${it.message}") }
+                    .getOrNull()
+            } else null
+            if (fallback != null) {
+                Log.i(TAG, "Analyzed $cleanUrl via page stream sniffer (${sniffed?.candidates?.size} candidates)")
+                fallback
+            } else {
+                throw primaryError
             }
         }.onSuccess {
             cachePut(cacheKey, it)
         }.onFailure {
             Log.e(TAG, "getVideoMeta failed for $cleanUrl", it)
+        }
+    }
+
+    private fun looksLikePlaceholderMeta(meta: VideoMeta): Boolean {
+        if (meta.formats.size != 1) return false
+        val f = meta.formats[0]
+        return f.formatId == "best" && f.ext == null && f.label.startsWith("Best available")
+    }
+
+    private suspend fun analyzeInstagramImages(url: String): VideoMeta? {
+        val post = runCatching { InstagramImageExtractor.fetch(url) }
+            .onFailure { Log.w(TAG, "Instagram photo extraction failed: ${it.message}") }
+            .getOrNull()
+            ?: return null
+        val urls = post.images.map { it.trim() }.filter { it.startsWith("http") }.distinct()
+        if (urls.isEmpty()) return null
+
+        val options = mutableListOf<FormatOption>()
+        if (urls.size > 1) {
+            options += FormatOption(
+                formatId = "images:" + org.json.JSONArray(urls).toString(),
+                label = "All ${urls.size} images",
+                ext = null,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = true,
+                isImage = true
+            )
+        }
+        urls.forEachIndexed { index, imageUrl ->
+            val ext = imageExtension(imageUrl)
+            val label = if (urls.size > 1) {
+                "Image ${index + 1} • ${ext.uppercase(Locale.US)}"
+            } else {
+                "Image • ${ext.uppercase(Locale.US)}"
+            }
+            options += FormatOption(
+                formatId = "image:$imageUrl",
+                label = label,
+                ext = ext,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = true,
+                isImage = true
+            )
+        }
+
+        return VideoMeta(
+            url = url,
+            id = post.shortcode,
+            title = post.title,
+            thumbnail = urls.first(),
+            uploader = post.uploader,
+            durationSeconds = null,
+            formats = options
+        )
+    }
+
+    private fun imageExtension(url: String): String {
+        val path = url.substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return when {
+            path.endsWith(".png") -> "png"
+            path.endsWith(".webp") -> "webp"
+            path.endsWith(".gif") -> "gif"
+            else -> "jpg"
         }
     }
 

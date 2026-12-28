@@ -62,6 +62,7 @@ object DriveManager {
 
     @Volatile private var appContext: Context? = null
     @Volatile private var authProcess: Process? = null
+    @Volatile private var authGeneration = 0
 
     private val _status = MutableStateFlow(DriveStatus())
     val status: StateFlow<DriveStatus> = _status.asStateFlow()
@@ -126,18 +127,24 @@ object DriveManager {
         if (current == DriveAuthState.Starting || current == DriveAuthState.Finishing ||
             current is DriveAuthState.WaitingForBrowser
         ) return
+        val generation = ++authGeneration
         scope.launch {
             _auth.value = DriveAuthState.Starting
             val result = runCatching {
-                withContext(Dispatchers.IO) { runBrowserAuthBlocking() }
+                withContext(Dispatchers.IO) { runBrowserAuthBlocking(generation) }
             }
-            _auth.value = result.getOrElse {
-                DriveAuthState.Error(it.message ?: "Google sign-in failed")
-            }
+            result.fold(
+                onSuccess = { state -> _auth.value = state },
+                onFailure = { e ->
+                    if (generation == authGeneration) {
+                        _auth.value = DriveAuthState.Error(e.message ?: "Google sign-in failed")
+                    }
+                }
+            )
         }
     }
 
-    private fun runBrowserAuthBlocking(): DriveAuthState {
+    private fun runBrowserAuthBlocking(generation: Int): DriveAuthState {
         if (!isAvailable()) throw RuntimeException("rclone component is missing")
         configDir().mkdirs()
         homeDir().mkdirs()
@@ -169,6 +176,10 @@ object DriveManager {
 
             proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
+                    if (generation != authGeneration) {
+                        proc.destroy()
+                        throw RuntimeException("Google sign-in was cancelled")
+                    }
                     if (output.length < 16_000) output.appendLine(line)
                     if (!opened) {
                         val url = AUTH_URL_REGEX.find(line)?.value
@@ -202,9 +213,15 @@ object DriveManager {
     }
 
     fun cancelBrowserAuth() {
+        authGeneration++
         authProcess?.let { if (it.isAlive) it.destroy() }
         authProcess = null
-        if (_auth.value is DriveAuthState.WaitingForBrowser) _auth.value = DriveAuthState.Idle
+        if (_auth.value is DriveAuthState.Starting ||
+            _auth.value is DriveAuthState.WaitingForBrowser ||
+            _auth.value is DriveAuthState.Finishing
+        ) {
+            _auth.value = DriveAuthState.Idle
+        }
     }
 
     /** Connects with a token JSON copied from `rclone authorize "drive"` on another device. */

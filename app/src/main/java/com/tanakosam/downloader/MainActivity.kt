@@ -40,9 +40,9 @@ class MainActivity : ComponentActivity() {
 }
 
 /**
- * Silently checks GitHub Releases for a newer app version when the app opens (at most once
- * every 12 hours) and shows an update dialog if one is available. "Later" hides that version
- * until the next release; Settings -> "Check for app updates" always works on demand.
+ * Checks GitHub Releases once at every app start and shows a cancelable update dialog if a
+ * newer release exists. "Cancel" hides that version until the next release; Settings ->
+ * "Check for app updates" always works on demand.
  */
 @Composable
 private fun AutoUpdateCheck() {

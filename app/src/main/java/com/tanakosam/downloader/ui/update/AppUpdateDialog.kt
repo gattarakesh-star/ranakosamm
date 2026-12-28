@@ -161,7 +161,7 @@ fun AppUpdateDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss, enabled = !busy) {
-                Text("Later")
+                Text("Cancel")
             }
         }
     )

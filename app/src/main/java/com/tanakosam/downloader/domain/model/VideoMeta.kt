@@ -21,5 +21,7 @@ data class FormatOption(
     val isAudioOnly: Boolean,
     val isVideoOnly: Boolean,
     /** True when fileSizeBytes is an estimate (from bitrate/duration or a converted audio size). */
-    val sizeIsEstimate: Boolean = false
+    val sizeIsEstimate: Boolean = false,
+    /** True for photo options from image posts (Instagram etc.); formatId carries the image URL. */
+    val isImage: Boolean = false
 )

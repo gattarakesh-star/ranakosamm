@@ -27,9 +27,11 @@ import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadStatus
+import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.drive.DriveUploadState
 import com.tanakosam.downloader.data.drive.UploadStatus
+import com.tanakosam.downloader.ui.common.DriveConnectDialog
 import com.tanakosam.downloader.ui.common.formatBytes
 import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 
@@ -40,10 +42,34 @@ fun DownloadsScreen(onBack: () -> Unit) {
     val localTasks by DownloadManager.tasks.collectAsState()
     val cloudTasks by CloudManager.tasks.collectAsState()
     val uploads by DriveManager.uploads.collectAsState()
+    val driveAuth by DriveManager.auth.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val tasks = remember(localTasks, cloudTasks) {
         (localTasks + cloudTasks).sortedByDescending { it.createdAt }
+    }
+
+    var pendingDriveUpload by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    // Once Google sign-in succeeds, automatically upload the task the user tapped.
+    LaunchedEffect(driveAuth, pendingDriveUpload) {
+        val req = pendingDriveUpload
+        if (req != null && driveAuth is DriveAuthState.Success) {
+            pendingDriveUpload = null
+            DriveManager.upload(req.first, req.second)
+        }
+    }
+
+    fun requestDriveUpload(taskId: String, path: String) {
+        if (DriveManager.hasConfig()) {
+            DriveManager.upload(taskId, path)
+        } else {
+            if (driveAuth is DriveAuthState.Success || driveAuth is DriveAuthState.Error) {
+                DriveManager.resetAuthState()
+            }
+            pendingDriveUpload = taskId to path
+            DriveManager.startBrowserAuth()
+        }
     }
 
     Scaffold(
@@ -186,13 +212,17 @@ fun DownloadsScreen(onBack: () -> Unit) {
                         uploadState = uploads[task.id],
                         onUploadToDrive = {
                             task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
-                                DriveManager.upload(task.id, path)
+                                requestDriveUpload(task.id, path)
                             }
                         }
                     )
                 }
             }
         }
+    }
+
+    if (pendingDriveUpload != null) {
+        DriveConnectDialog(onCancel = { pendingDriveUpload = null })
     }
 }
 

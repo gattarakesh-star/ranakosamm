@@ -39,9 +39,17 @@ class AppUpdateManager(private val context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val updatesDir = File(context.cacheDir, "app-updates")
 
+    /**
+     * Every app start checks once for a newer release, so a newly published update always
+     * shows its popup on the next launch. The dismissed-version check still prevents the
+     * same version from nagging again after the user cancels it.
+     */
     fun shouldAutoCheck(now: Long = System.currentTimeMillis()): Boolean {
-        val last = prefs.getLong(KEY_LAST_CHECK, 0L)
-        return last <= 0L || now - last >= AUTO_CHECK_INTERVAL_MS
+        synchronized(autoCheckLock) {
+            if (autoCheckClaimed) return false
+            autoCheckClaimed = true
+            return true
+        }
     }
 
     fun dismissedVersion(): String? = prefs.getString(KEY_DISMISSED_VERSION, null)
@@ -308,7 +316,8 @@ class AppUpdateManager(private val context: Context) {
         private const val PREFS_NAME = "app_update_prefs"
         private const val KEY_LAST_CHECK = "last_auto_check_ms"
         private const val KEY_DISMISSED_VERSION = "dismissed_version"
-        private const val AUTO_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
         private const val MAX_CHANGELOG_CHARS = 1200
+        private val autoCheckLock = Any()
+        @Volatile private var autoCheckClaimed = false
     }
 }
