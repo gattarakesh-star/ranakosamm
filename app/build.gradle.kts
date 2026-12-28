@@ -14,8 +14,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 13
-        versionName = "1.10.2"
+        versionCode = 14
+        versionName = "1.11.0"
 
         // Optional build-time defaults for cloud upload (Oracle worker). Example:
         //   gradle assembleRelease -Ptanakosam.cloudWorkerUrl=https://your-vm:8080 -Ptanakosam.cloudApiKey=secret

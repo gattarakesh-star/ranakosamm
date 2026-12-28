@@ -1,8 +1,11 @@
 package com.tanakosam.downloader.ui.home
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -13,10 +16,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -288,6 +301,9 @@ fun HomeScreen(
                     title = "Downloads",
                     subtitle = "Your downloaded files",
                     icon = Icons.Default.Download,
+                    accent = DownloadsAccent,
+                    badgeTop = Color(0xFF6BB6FF),
+                    badgeBottom = Color(0xFF1D5BFF),
                     modifier = Modifier.weight(1f),
                     onClick = onOpenDownloads
                 )
@@ -296,6 +312,9 @@ fun HomeScreen(
                     title = "History",
                     subtitle = "Previously downloaded",
                     icon = Icons.Default.History,
+                    accent = HistoryAccent,
+                    badgeTop = Color(0xFFB07CFF),
+                    badgeBottom = Color(0xFF6D28D9),
                     modifier = Modifier.weight(1f),
                     onClick = onOpenHistory
                 )
@@ -356,65 +375,206 @@ fun HomeScreen(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val DownloadsAccent = Color(0xFF60A5FA)
+private val HistoryAccent = Color(0xFFC4A1FF)
+private val GlassTitleColor = Color(0xFFF7F7FA)
+private val GlassSubtitleColor = Color(0xFFA0A6B4)
+
+/**
+ * Liquid Glass quick-access card (compact, pure black glass with a soft accent bloom on the
+ * upper portion, thin rim highlight, accent icon bubble and a circular glass arrow button).
+ */
 @Composable
 private fun QuickAccessCard(
     title: String,
     subtitle: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
+    accent: Color,
+    badgeTop: Color,
+    badgeBottom: Color,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(22.dp)
 
-    Card(
-        onClick = onClick,
-        modifier = modifier.height(142.dp),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = colors.surface
-        ),
-        elevation = CardDefaults.cardElevation(
-            defaultElevation = 2.dp
-        )
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(15.dp),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
+    Box(
+        modifier = modifier
+            .height(96.dp)
+            .shadow(
+                elevation = 10.dp,
+                shape = shape,
+                clip = false,
+                ambientColor = accent.copy(alpha = 0.35f),
+                spotColor = accent.copy(alpha = 0.35f)
+            )
+            .clip(shape)
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                val corner = CornerRadius(22.dp.toPx(), 22.dp.toPx())
+                val baseBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFF1A1B21),
+                        Color(0xFF0A0A0D),
+                        Color(0xFF050506)
+                    ),
+                    startY = 0f,
+                    endY = h
+                )
+                // Soft coloured liquid light bleeding through the upper glass.
+                val bloomBrush = Brush.radialGradient(
+                    colors = listOf(
+                        accent.copy(alpha = 0.40f),
+                        accent.copy(alpha = 0.13f),
+                        Color.Transparent
+                    ),
+                    center = Offset(w * 0.26f, h * 0.06f),
+                    radius = w * 1.15f
+                )
+                // Glossy white sheen fading down from the top edge.
+                val sheenBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.09f),
+                        Color.White.copy(alpha = 0.02f),
+                        Color.Transparent
+                    ),
+                    startY = 0f,
+                    endY = h * 0.52f
+                )
+                // Semi-transparent glass border, brighter along the top.
+                val rimBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = 0.42f),
+                        Color.White.copy(alpha = 0.10f),
+                        Color.White.copy(alpha = 0.05f)
+                    ),
+                    startY = 0f,
+                    endY = h
+                )
+                // Accent rim light fading away from the top-left corner.
+                val accentRimBrush = Brush.linearGradient(
+                    colors = listOf(
+                        accent.copy(alpha = 0.85f),
+                        accent.copy(alpha = 0.22f),
+                        Color.Transparent
+                    ),
+                    start = Offset(0f, 0f),
+                    end = Offset(w * 0.72f, h * 0.72f)
+                )
+                val rimWidth = 1.dp.toPx()
+                val accentWidth = 1.6.dp.toPx()
 
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = colors.primaryContainer,
-                modifier = Modifier.size(42.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = colors.primary
+                onDrawBehind {
+                    drawRoundRect(brush = baseBrush, cornerRadius = corner, size = size)
+                    drawRoundRect(brush = bloomBrush, cornerRadius = corner, size = size)
+                    drawRoundRect(brush = sheenBrush, cornerRadius = corner, size = size)
+
+                    // Inner bevel hairline.
+                    val inset = 2.dp.toPx()
+                    drawRoundRect(
+                        brush = rimBrush,
+                        topLeft = Offset(inset, inset),
+                        size = Size(w - inset * 2f, h - inset * 2f),
+                        cornerRadius = CornerRadius(20.dp.toPx(), 20.dp.toPx()),
+                        style = Stroke(width = rimWidth)
+                    )
+
+                    // Outer accent rim light.
+                    drawRoundRect(
+                        brush = accentRimBrush,
+                        topLeft = Offset(accentWidth / 2f, accentWidth / 2f),
+                        size = Size(w - accentWidth, h - accentWidth),
+                        cornerRadius = corner,
+                        style = Stroke(width = accentWidth)
                     )
                 }
             }
-
-            Column {
-                Text(
-                    text = title,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                    color = colors.onSurface
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp)
+    ) {
+        // Blue / violet translucent circular icon container.
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .size(32.dp)
+                .shadow(
+                    elevation = 6.dp,
+                    shape = CircleShape,
+                    clip = false,
+                    ambientColor = accent.copy(alpha = 0.6f),
+                    spotColor = accent.copy(alpha = 0.6f)
                 )
+                .clip(CircleShape)
+                .background(Brush.verticalGradient(listOf(badgeTop, badgeBottom)))
+                .drawWithCache {
+                    val highlight = Brush.radialGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.42f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.32f, size.height * 0.20f),
+                        radius = size.width * 0.9f
+                    )
+                    onDrawBehind {
+                        drawCircle(brush = highlight, radius = size.minDimension / 2f)
+                    }
+                }
+                .border(1.dp, Color.White.copy(alpha = 0.40f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(17.dp)
+            )
+        }
 
-                Spacer(modifier = Modifier.height(3.dp))
-
-                Text(
-                    text = subtitle,
-                    fontSize = 11.sp,
-                    color = colors.onSurfaceVariant
+        // Small circular translucent glass arrow button.
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .size(21.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color.White.copy(alpha = 0.16f),
+                            Color.White.copy(alpha = 0.05f)
+                        )
+                    )
                 )
-            }
+                .border(1.dp, Color.White.copy(alpha = 0.26f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.ArrowForward,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.94f),
+                modifier = Modifier.size(12.dp)
+            )
+        }
+
+        // Title and description anchored at the bottom-left.
+        Column(
+            modifier = Modifier.align(Alignment.BottomStart)
+        ) {
+            Text(
+                text = title,
+                color = GlassTitleColor,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                lineHeight = 17.sp,
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                color = GlassSubtitleColor,
+                fontSize = 10.sp,
+                lineHeight = 13.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

@@ -104,20 +104,12 @@ fun DetailsScreen(
     val colors = MaterialTheme.colorScheme
     val audioPref = TanaKosamApp.instance.settings.defaultAudioFormat
 
-    var category by remember(url) { mutableStateOf(FormatCategory.VIDEO_AUDIO) }
+    var category by remember(url) { mutableStateOf<FormatCategory?>(null) }
     var categoryExpanded by remember { mutableStateOf(false) }
     var cloudDialogMessage by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(url) {
         vm.load(url)
-    }
-
-    // Audio-only sources have no video formats; start the dropdown on "Audio only".
-    LaunchedEffect(state.meta) {
-        val formats = state.meta?.formats ?: return@LaunchedEffect
-        if (formats.isNotEmpty() && formats.none { !it.isAudioOnly }) {
-            category = FormatCategory.AUDIO_ONLY
-        }
     }
 
     Scaffold(
@@ -146,7 +138,7 @@ fun DetailsScreen(
         bottomBar = {
             val meta = state.meta
             val selected = when {
-                meta == null -> null
+                meta == null || category == null -> null
                 state.selectedFormatId == DownloadManager.THUMBNAIL_FORMAT_ID -> THUMBNAIL_OPTION
                 else -> meta.formats.find { it.formatId == state.selectedFormatId }
             }
@@ -447,11 +439,14 @@ fun DetailsScreen(
                                 onExpandedChange = { categoryExpanded = !categoryExpanded }
                             ) {
                                 OutlinedTextField(
-                                    value = category.title,
+                                    value = category?.title ?: "",
                                     onValueChange = {},
                                     readOnly = true,
                                     label = { Text("Download type") },
-                                    supportingText = { Text(category.subtitle) },
+                                    placeholder = { Text("Select an option") },
+                                    supportingText = {
+                                        Text(category?.subtitle ?: "Choose what you want to download")
+                                    },
                                     trailingIcon = {
                                         ExposedDropdownMenuDefaults.TrailingIcon(
                                             expanded = categoryExpanded
@@ -601,9 +596,10 @@ fun DetailsScreen(
                         FormatCategory.VIDEO_AUDIO -> meta.formats.filter { !it.isAudioOnly }
                         FormatCategory.AUDIO_ONLY -> meta.formats.filter { it.isAudioOnly }
                         FormatCategory.THUMBNAIL -> emptyList()
+                        null -> emptyList()
                     }
 
-                    if (visibleFormats.isEmpty() && category != FormatCategory.THUMBNAIL) {
+                    if (category != null && visibleFormats.isEmpty() && category != FormatCategory.THUMBNAIL) {
                         item {
                             Text(
                                 if (category == FormatCategory.AUDIO_ONLY) {

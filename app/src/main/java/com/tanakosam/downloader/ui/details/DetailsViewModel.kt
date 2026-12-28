@@ -33,8 +33,9 @@ class DetailsViewModel : ViewModel() {
             val result = engine.getVideoMeta(url)
             _uiState.value = result.fold(
                 onSuccess = { meta ->
-                    val defaultFormat = pickDefaultFormat(meta.formats)
-                    DetailsUiState(meta = meta, selectedFormatId = defaultFormat?.formatId)
+                    // No format is pre-selected: the user picks a download type from the
+                    // dropdown first, and only then do the format options appear.
+                    DetailsUiState(meta = meta, selectedFormatId = null)
                 },
                 onFailure = { e -> DetailsUiState(error = friendlyError(e)) }
             )
@@ -48,16 +49,6 @@ class DetailsViewModel : ViewModel() {
     fun selectedFormat(): FormatOption? {
         val s = _uiState.value
         return s.meta?.formats?.firstOrNull { it.formatId == s.selectedFormatId }
-    }
-
-    private fun pickDefaultFormat(formats: List<FormatOption>): FormatOption? {
-        if (formats.isEmpty()) return null
-        val videos = formats.filter { !it.isAudioOnly }.sortedByDescending { it.height ?: 0 }
-        // Prefer the best video option up to 1080p (good quality without huge files),
-        // otherwise the highest available, otherwise audio-only.
-        return videos.firstOrNull { (it.height ?: 0) <= 1080 }
-            ?: videos.firstOrNull()
-            ?: formats.firstOrNull()
     }
 
     private fun friendlyError(e: Throwable): String {
