@@ -92,11 +92,30 @@ jobs:
             -pkeyopt rsa_mgf1_md:sha256 \
             -in out/key.enc -out out/key.txt
           KEYPAIR="$(cat out/key.txt)"
-          KEYHEX="${KEYPAIR%%:*}"
-          IVHEX="${KEYPAIR##*:}"
           printf '%s' "$ENC_TOKEN" | base64 -d > out/token.enc
-          openssl enc -d -aes-256-cbc -K "$KEYHEX" -iv "$IVHEX" \
-            -in out/token.enc -out out/token.json
+          KEYPAIR="$KEYPAIR" python3 - <<'PY'
+          import base64, hashlib, hmac, os, sys
+          key_hex, iv_hex = os.environ["KEYPAIR"].split(":")
+          master = bytes.fromhex(key_hex)
+          iv = bytes.fromhex(iv_hex)
+          enc_key = hashlib.sha256(master + b"enc").digest()
+          mac_key = hashlib.sha256(master + b"mac").digest()
+          raw = base64.b64decode(os.environ["ENC_TOKEN"])
+          if raw[:16] != iv:
+              sys.exit("token nonce mismatch")
+          ct, tag = raw[16:-32], raw[-32:]
+          expect = hmac.new(mac_key, iv + ct, hashlib.sha256).digest()
+          if not hmac.compare_digest(tag, expect):
+              sys.exit("token authentication failed")
+          stream = bytearray()
+          counter = 0
+          while len(stream) < len(ct):
+              stream += hashlib.sha256(enc_key + iv + counter.to_bytes(4, "big")).digest()
+              counter += 1
+          pt = bytes(a ^ b for a, b in zip(ct, stream))
+          with open("out/token.json", "wb") as f:
+              f.write(pt)
+          PY
           {
             echo "[gdrive]"
             echo "type = drive"
@@ -106,6 +125,7 @@ jobs:
             echo
           } > out/rclone.conf
           rm -f out/private.pem out/key.enc out/key.txt out/token.enc out/token.json
+          unset KEYPAIR
 
           python3 - <<'PY'
           import base64, json, os
