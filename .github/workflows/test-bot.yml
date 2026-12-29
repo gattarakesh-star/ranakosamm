@@ -11,24 +11,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - client: tv_simply
-            fam: "-4"
-            tag: tv_simply_v4_a
-          - client: tv_simply
-            fam: "-4"
-            tag: tv_simply_v4_b
-          - client: tv_samsung
-            fam: "-4"
-            tag: tv_samsung_v4
-          - client: tv_samsung
-            fam: "-6"
-            tag: tv_samsung_v6
-          - client: web_embedded
-            fam: "-4"
-            tag: web_embedded_v4
-          - client: default
-            fam: "-4"
-            tag: default_v4
+          - fam: "-4"
+            tag: dm_v4_a
+          - fam: "-4"
+            tag: dm_v4_b
+          - fam: "-4"
+            tag: dm_v4_c
+          - fam: "-6"
+            tag: dm_v6_a
+          - fam: "-6"
+            tag: dm_v6_b
+          - fam: "-6"
+            tag: dm_v6_c
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -53,7 +47,6 @@ jobs:
           sudo apt-get install -y -qq cloudflare-warp
       - name: Diagnose
         env:
-          CLIENT: ${{ matrix.client }}
           FAM: ${{ matrix.fam }}
           TAG: ${{ matrix.tag }}
         run: bash .github/test-diag.sh
