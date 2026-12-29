@@ -4,105 +4,106 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
+  probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: reg_tv
+          - name: warp_probe
+            mode: probe
+          - name: tv_reg_rotate
+            mode: reg
             clients: tv_simply
-            ep: "0"
-            masque: "0"
-          - name: reg_ep_tv
+          - name: tv_reconnect
+            mode: reconnect
             clients: tv_simply
-            ep: "1"
-            masque: "0"
-          - name: masque_reg_ep_tv
+          - name: tv_endpoint
+            mode: endpoint
             clients: tv_simply
-            ep: "1"
-            masque: "1"
-          - name: reg_ep_multi
-            clients: "tv_simply,web,mweb,web_safari"
-            ep: "1"
-            masque: "0"
-          - name: reg_ep_default
-            clients: ""
-            ep: "1"
-            masque: "0"
     steps:
       - name: Install tools
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg unzip git
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL -o "$HOME/.local/bin/yt-dlp" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
-          chmod +x "$HOME/.local/bin/yt-dlp"
-          curl -fsSL https://deno.land/install.sh | sh
-          export PATH="$HOME/.deno/bin:$PATH"
-          echo "node=$(node --version) npm=$(npm --version) deno=$(deno --version | head -1)"
-          mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
-          curl -fsSL -o /tmp/bg.zip "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
-          unzip -oq /tmp/bg.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
-          git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
-          cd "$HOME/bgutil-ytdlp-pot-provider/server"
-          timeout -k 10 150 npm ci --silent --omit=dev
-          ls "$HOME/bgutil-ytdlp-pot-provider/server/node_modules" | wc -l
+          sudo apt-get install -y -qq unzip git
+          if [ "${{ matrix.mode }}" != "probe" ]; then
+            sudo apt-get install -y -qq ffmpeg
+            mkdir -p "$HOME/.local/bin"
+            curl -fsSL -o "$HOME/.local/bin/yt-dlp" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+            chmod +x "$HOME/.local/bin/yt-dlp"
+            curl -fsSL https://deno.land/install.sh | sh
+            mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
+            curl -fsSL -o /tmp/bg.zip "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
+            unzip -oq /tmp/bg.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
+            git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
+            cd "$HOME/bgutil-ytdlp-pot-provider/server"
+            timeout -k 10 150 npm ci --silent --omit=dev
+            echo "npm done: $(ls node_modules | wc -l)"
+          fi
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
           sudo apt-get update -qq
           sudo apt-get install -y -qq cloudflare-warp
-          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null || true
-          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null || true
-          echo "ipv6 disabled: $(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
-          sudo warp-cli --accept-tos registration --help 2>&1 | head -20 || true
       - name: Run yt-dlp
         env:
-          EP_CYCLE: ${{ matrix.ep }}
-          USE_MASQUE: ${{ matrix.masque }}
+          MODE: ${{ matrix.mode }}
           CLIENTS: ${{ matrix.clients }}
         run: |
           export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
           set +e
-          URL="https://www.youtube.com/watch?v=xGqX4q4j_VQ"
-          ENDPOINTS=("162.159.192.1:2408" "162.159.193.1:2408" "162.159.195.1:2408" "188.114.96.1:2408" "engage.cloudflareclient.com:2408")
-          rotate() {
-            local idx="$1"
-            sudo warp-cli --accept-tos disconnect >/dev/null 2>&1
-            sleep 1
-            sudo warp-cli --accept-tos registration delete </dev/null >/dev/null 2>&1
-            sleep 1
-            sudo warp-cli --accept-tos registration new </dev/null >/dev/null 2>&1
-            if [ "$USE_MASQUE" = "1" ]; then
-              sudo warp-cli --accept-tos tunnel protocol set MASQUE >/dev/null 2>&1 || echo "masque set failed"
-            fi
-            if [ "$EP_CYCLE" = "1" ]; then
-              local ep="${ENDPOINTS[$((idx % 5))]}"
-              sudo warp-cli --accept-tos tunnel endpoint set "$ep" >/dev/null 2>&1 || echo "endpoint set failed $ep"
-            fi
-            sudo warp-cli --accept-tos connect >/dev/null 2>&1
-            for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-              sleep 2
-              if curl -sS --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then break; fi
+          wcli() { timeout 15 sudo warp-cli --accept-tos "$@" 2>&1 | tr '\n' ' ' | cut -c1-220; echo " [rc=$?]"; }
+          trace() { curl -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' '; echo; }
+          wcli registration new
+          for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2; trace | grep -q 'warp=on' && break; done
+          echo "INIT:"; trace
+          if [ "$MODE" = "probe" ]; then
+            echo "--- show"; wcli registration show
+            echo "--- disconnect"; wcli disconnect
+            echo "--- delete"; wcli registration delete
+            echo "--- show after delete"; wcli registration show
+            echo "--- new"; wcli registration new
+            echo "--- connect"; wcli connect
+            for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2; trace | grep -q 'warp=on' && break; done
+            echo "AFTER RENEW:"; trace
+            for n in 1 2 3 4 5; do
+              wcli disconnect >/dev/null; wcli connect >/dev/null
+              for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2; trace | grep -q 'warp=on' && break; done
+              echo "RECONNECT $n:"; trace
             done
-            curl -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' '
-            echo
-          }
-          rotate 0
+            echo "--- endpoint help"; timeout 15 sudo warp-cli --accept-tos tunnel endpoint set 162.159.193.1:2408 2>&1 | tail -4
+            wcli disconnect; wcli connect
+            for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2; trace | grep -q 'warp=on' && break; done
+            echo "ENDPOINT 193:"; trace
+            exit 0
+          fi
+          URL="https://www.youtube.com/watch?v=xGqX4q4j_VQ"
+          ENDPOINTS=("162.159.192.1:2408" "162.159.193.1:2408" "162.159.195.1:2408" "188.114.96.1:2408")
           for attempt in 1 2 3 4 5; do
             echo "========== ATTEMPT $attempt"
             if [ "$attempt" -gt 1 ]; then
-              rotate "$attempt"
+              if [ "$MODE" = "reg" ]; then
+                wcli disconnect
+                echo -n "delete: "; wcli registration delete
+                echo -n "new: "; wcli registration new
+              elif [ "$MODE" = "endpoint" ]; then
+                wcli disconnect
+                ep="${ENDPOINTS[$(( (attempt - 2) % 4 ))]}"
+                echo -n "endpoint $ep: "; wcli tunnel endpoint set "$ep"
+                echo -n "new: "; wcli registration new
+              else
+                wcli disconnect
+              fi
+              echo -n "connect: "; wcli connect
+              for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2; trace | grep -q 'warp=on' && break; done
+              echo -n "trace: "; trace
             fi
-            rm -f /tmp/out-* /tmp/out-*.part
-            EXTRA=""
-            if [ -n "$CLIENTS" ]; then EXTRA="--extractor-args youtube:player_client=$CLIENTS"; fi
-            timeout 135 yt-dlp -v -4 --js-runtimes deno $EXTRA -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime --socket-timeout 15 --retries 2 --fragment-retries 2 -o "/tmp/out-%(id)s.%(ext)s" "$URL" > /tmp/yt.log 2>&1
+            rm -f /tmp/out-*
+            timeout 90 yt-dlp -v -4 --js-runtimes deno --extractor-args "youtube:player_client=$CLIENTS" -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime --socket-timeout 12 --retries 1 --fragment-retries 1 -o "/tmp/out-%(id)s.%(ext)s" "$URL" > /tmp/yt.log 2>&1
             rc=$?
             echo "EXIT=$rc"
-            grep -E "PO Token Providers|Generating a gvs|Retrieved a gvs|playability status|Downloading [0-9]+ format|HTTP Error|ERROR|Sign in|Destination|100% of|Merger" /tmp/yt.log | cut -c1-250 | tail -18
+            grep -E "playability status|Downloading [0-9]+ format|HTTP Error|ERROR|Destination|100% of|Merger" /tmp/yt.log | cut -c1-200 | tail -8
             ls -lh /tmp/out-* 2>/dev/null || true
             if [ "$rc" = "0" ]; then echo "SUCCESS_ATTEMPT=$attempt"; break; fi
           done
