@@ -6,13 +6,14 @@ on:
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 14
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: diag_a
           - name: diag_b
+          - name: diag_c
     steps:
       - name: Install tools
         run: |
@@ -39,15 +40,31 @@ jobs:
           export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
           set +e
           trace4() { curl -4 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' '; echo; }
+          trace6() { curl -6 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' '; echo; }
           URL="https://www.youtube.com/watch?v=xGqX4q4j_VQ"
+          FORMAT="137+140-drc/bestvideo*+bestaudio/best"
           timeout 15 sudo warp-cli --accept-tos registration new >/dev/null 2>&1
           timeout 15 sudo warp-cli --accept-tos connect >/dev/null 2>&1
           for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2; trace4 | grep -q 'warp=on' && break; done
           echo "INIT4: $(trace4)"
+          echo "INIT6: $(trace6)"
+          echo "===== IPV6 TV_SIMPLY EXTRACT"
+          timeout 55 yt-dlp -6 --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" -f "$FORMAT" --no-playlist -g "$URL" > /tmp/g6.out 2> /tmp/g6.err
+          grc6=$?
+          echo "G6_EXIT=$grc6 lines=$(wc -l < /tmp/g6.out)"
+          grep -E "playability status|ERROR|HTTP Error" /tmp/g6.err | cut -c1-140 | tail -3
+          if [ "$grc6" = "0" ] && grep -q '^https://' /tmp/g6.out; then
+            echo "===== IPV6 FULL DOWNLOAD"
+            timeout 150 yt-dlp -6 -v --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" -f "$FORMAT" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/v6.%(ext)s" "$URL" > /tmp/v6.log 2>&1
+            echo "V6_FULL_EXIT=$?"
+            ls -lh /tmp/v6.* 2>/dev/null
+            grep -E "Downloading [0-9]+ format|Destination|100% of|Merger|ERROR|HTTP Error" /tmp/v6.log | cut -c1-220 | tail -12
+            exit 0
+          fi
           GOT=0
           for round in 1 2 3 4 5 6; do
             echo "===== ROUND $round $(trace4)"
-            timeout 55 yt-dlp -4 --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" -f "137+140-drc/bestvideo*+bestaudio/best" --no-playlist -g "$URL" > /tmp/g.out 2> /tmp/g.err
+            timeout 55 yt-dlp -4 --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" -f "$FORMAT" --no-playlist -g "$URL" > /tmp/g.out 2> /tmp/g.err
             grc=$?
             echo "G_EXIT=$grc lines=$(wc -l < /tmp/g.out)"
             grep -E "playability status|ERROR|HTTP Error" /tmp/g.err | cut -c1-140 | tail -3
@@ -73,21 +90,9 @@ jobs:
           curl -4 -sS --max-time 15 -o /dev/null -w 'default_r0-=%{http_code}\n' -r 0- "$U"
           curl -4 -sS --max-time 15 -o /dev/null -w 'ua_r0-2000=%{http_code}\n' -A "$UA" -r 0-2000 "$U"
           curl -4 -sS --max-time 15 -o /dev/null -w 'ua_r0-=%{http_code}\n' -A "$UA" -r 0- "$U"
-          curl -4 -sS --max-time 15 -o /dev/null -w 'ua_identity_r0-=%{http_code}\n' -A "$UA" -H 'Accept-Encoding: identity' -r 0- "$U"
-          python3 - "$U" <<'PY'
-                    import sys, urllib.request
-                    u=sys.argv[1]
-                    for rng in ['bytes=0-2000','bytes=0-']:
-                        req=urllib.request.Request(u, headers={'Range':rng,'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'})
-                        try:
-                            with urllib.request.urlopen(req, timeout=15) as r:
-                                print('py', rng, r.status, r.headers.get('Content-Length'))
-                        except Exception as e:
-                            print('py', rng, 'ERR', e)
-          PY
           echo "----- YT-DLP FULL WITH CURL DOWNLOADER"
-          timeout 160 yt-dlp -4 -v --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" --downloader curl --downloader-args "curl:-4" -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/out.%(ext)s" "$URL" > /tmp/y.log 2>&1
+          timeout 150 yt-dlp -4 -v --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" --downloader curl --downloader-args "curl:-4" -f "$FORMAT" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/out.%(ext)s" "$URL" > /tmp/y.log 2>&1
           echo "CURLDL_EXIT=$?"
-          ls -lh /tmp/out.* /tmp/out*.part 2>/dev/null
-          grep -E "Downloading [0-9]+ format|Destination|100% of|Merger|ERROR|HTTP Error|Invoking" /tmp/y.log | cut -c1-200 | tail -15
+          ls -lh /tmp/out* 2>/dev/null
+          grep -E "Downloading [0-9]+ format|Destination|100% of|Merger|ERROR|HTTP Error|Invoking" /tmp/y.log | cut -c1-220 | tail -15
           exit 0
