@@ -63,11 +63,11 @@ jobs:
           U=$(head -1 /tmp/urls.txt)
           U2=$(sed -n '2p' /tmp/urls.txt)
           python3 - "$U" "$U2" <<'PY'
-import sys, urllib.parse
-for name, u in [('V', sys.argv[1]), ('A', sys.argv[2] if len(sys.argv)>2 else '')]:
-    if not u: continue
-    p=urllib.parse.urlparse(u); q=urllib.parse.parse_qs(p.query)
-    print(name, p.netloc, 'itag='+str(q.get('itag')), 'ip='+str(q.get('ip')), 'len='+str(len(u)))
+          import sys, urllib.parse
+          for name, u in [('V', sys.argv[1]), ('A', sys.argv[2] if len(sys.argv)>2 else '')]:
+              if not u: continue
+              p=urllib.parse.urlparse(u); q=urllib.parse.parse_qs(p.query)
+              print(name, p.netloc, 'itag='+str(q.get('itag')), 'ip='+str(q.get('ip')), 'len='+str(len(u)))
           PY
           echo "EGRESS4: $(trace4)"
           echo "----- CURL -L loop"
