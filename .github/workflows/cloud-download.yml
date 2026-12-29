@@ -32,6 +32,16 @@ on:
         required: false
         type: string
         default: ""
+      is_direct:
+        description: "Direct media URL (image/audio/video file)"
+        required: false
+        type: string
+        default: "false"
+      direct_ext:
+        description: "File extension for direct media"
+        required: false
+        type: string
+        default: ""
       enc_key:
         description: "Encrypted AES key/IV"
         required: true
@@ -75,6 +85,8 @@ jobs:
           FORMAT_ARGS_B64: ${{ inputs.format_args_b64 }}
           IS_THUMBNAIL: ${{ inputs.is_thumbnail }}
           THUMBNAIL_URL: ${{ inputs.thumbnail_url }}
+          IS_DIRECT: ${{ inputs.is_direct }}
+          DIRECT_EXT: ${{ inputs.direct_ext }}
           RCLONE_CONFIG: ${{ github.workspace }}/out/rclone.conf
         run: |
           set -euo pipefail
@@ -116,14 +128,28 @@ jobs:
           with open("out/token.json", "wb") as f:
               f.write(pt)
           PY
-          {
-            echo "[gdrive]"
-            echo "type = drive"
-            echo "scope = drive"
-            printf 'token = '
-            cat out/token.json
-            echo
-          } > out/rclone.conf
+          python3 - <<'PY'
+          import json, os
+          with open("out/token.json", "r") as f:
+              payload = json.load(f)
+          if isinstance(payload, dict) and isinstance(payload.get("token"), dict):
+              token_obj = payload["token"]
+              client_id = str(payload.get("client_id") or "")
+              client_secret = str(payload.get("client_secret") or "")
+          else:
+              token_obj = payload
+              client_id = ""
+              client_secret = ""
+          lines = ["[gdrive]", "type = drive", "scope = drive"]
+          if client_id:
+              lines.append("client_id = " + client_id)
+          if client_secret:
+              lines.append("client_secret = " + client_secret)
+          lines.append("token = " + json.dumps(token_obj))
+          with open("out/rclone.conf", "w") as f:
+              f.write("\n".join(lines) + "\n")
+          os.chmod("out/rclone.conf", 0o600)
+          PY
           rm -f out/private.pem out/key.enc out/key.txt out/token.enc out/token.json
           unset KEYPAIR
 
@@ -138,6 +164,8 @@ jobs:
               "format_args": args,
               "is_thumbnail": (os.environ.get("IS_THUMBNAIL", "false").lower() == "true"),
               "thumbnail_url": os.environ.get("THUMBNAIL_URL", ""),
+              "is_direct": (os.environ.get("IS_DIRECT", "false").lower() == "true"),
+              "direct_ext": os.environ.get("DIRECT_EXT", ""),
               "remote_dir": "gdrive:TanaKosam",
           }
           with open("out/job.json", "w") as f:

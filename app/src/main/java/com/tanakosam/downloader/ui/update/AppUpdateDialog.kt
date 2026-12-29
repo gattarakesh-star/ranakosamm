@@ -205,7 +205,8 @@ fun AppUpdateDialog(
                     "Tana Kosam ${info.versionName} is available (you have ${BuildConfig.VERSION_NAME}).",
                     fontSize = 14.sp
                 )
-                if (info.changelog.isNotBlank()) {
+                val points = remember(info.changelog) { briefChangelogPoints(info.changelog) }
+                if (points.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "What's new",
@@ -213,11 +214,14 @@ fun AppUpdateDialog(
                         fontSize = 13.sp
                     )
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        info.changelog,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp
-                    )
+                    points.forEach { point ->
+                        Text(
+                            "• $point",
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
+                        )
+                        Spacer(Modifier.height(3.dp))
+                    }
                 }
                 if (active || status.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
@@ -273,7 +277,7 @@ fun AppUpdateDialog(
                 if (!active && !manager.canInstallPackages()) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "Android will ask you to allow \"Install unknown apps\" for Tana Kosam the first time.",
+                        "Android will ask to allow installs from Tana Kosam the first time.",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -321,4 +325,39 @@ fun AppUpdateDialog(
             }
         }
     )
+}
+
+
+/** Keeps the update popup short: max 4 brief bullet points, each clipped at a word boundary. */
+private fun briefChangelogPoints(changelog: String): List<String> {
+    if (changelog.isBlank()) return emptyList()
+    val bulletRegex = Regex("""^\s*(?:[-*•]|\d+[.)])\s+(.+)$""")
+    val bullets = changelog.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotBlank() && !it.startsWith("#") }
+        .mapNotNull { line -> bulletRegex.find(line)?.groupValues?.getOrNull(1) }
+        .map { shortenPoint(it) }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(4)
+        .toList()
+    if (bullets.isNotEmpty()) return bullets
+    // Older release notes may be plain paragraphs: show only the first brief sentence/line.
+    val firstParagraph = changelog.lineSequence()
+        .map { it.trim() }
+        .firstOrNull { it.isNotBlank() && !it.startsWith("#") }
+        ?: return emptyList()
+    return listOf(shortenPoint(firstParagraph))
+}
+
+private fun shortenPoint(raw: String, maxChars: Int = 72): String {
+    val clean = raw
+        .replace(Regex("""\*\*|__|`"""), "")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+        .trimStart('-', '*', '•', ' ')
+    if (clean.length <= maxChars) return clean
+    val cut = clean.take(maxChars)
+    val atWord = cut.substringBeforeLast(' ', cut).ifBlank { cut }
+    return atWord.trimEnd(' ', ',', '.', ';', ':', '-') + "…"
 }

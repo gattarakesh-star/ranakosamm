@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadStatus
+import com.tanakosam.downloader.data.download.DownloadTask
 import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.drive.DriveUploadState
@@ -77,6 +78,37 @@ fun DownloadsScreen(onBack: () -> Unit) {
             }
             pendingDriveUpload = PendingDriveUpload(taskId, path, allowMetered)
             DriveManager.startBrowserAuth()
+        }
+    }
+
+    // After a local "Download now" finishes, offer Upload to Drive. This local upload uses
+    // the user's own internet (Wi-Fi or mobile data), not GitHub's servers.
+    var completionPromptTask by remember { mutableStateOf<DownloadTask?>(null) }
+    val wasActive = remember { mutableSetOf<String>() }
+    val promptedIds = remember { mutableSetOf<String>() }
+    LaunchedEffect(localTasks, completionPromptTask) {
+        localTasks.forEach { t ->
+            if (!t.isCloud && (t.status == DownloadStatus.QUEUED ||
+                    t.status == DownloadStatus.RUNNING ||
+                    t.status == DownloadStatus.PAUSED)
+            ) {
+                wasActive += t.id
+            }
+        }
+        if (completionPromptTask == null) {
+            val finished = localTasks
+                .filter {
+                    !it.isCloud &&
+                        it.status == DownloadStatus.COMPLETED &&
+                        it.id in wasActive &&
+                        it.id !in promptedIds &&
+                        !it.outputPath.isNullOrBlank()
+                }
+                .minByOrNull { it.createdAt }
+            if (finished != null) {
+                promptedIds += finished.id
+                completionPromptTask = finished
+            }
         }
     }
 
@@ -241,6 +273,38 @@ fun DownloadsScreen(onBack: () -> Unit) {
 
     if (pendingDriveUpload != null) {
         DriveConnectDialog(onCancel = { pendingDriveUpload = null })
+    }
+
+    completionPromptTask?.let { task ->
+        AlertDialog(
+            onDismissRequest = { completionPromptTask = null },
+            title = { Text("Download complete") },
+            text = {
+                Text(
+                    "Upload \"${task.title}\" to Google Drive?\n\nThis upload uses your own internet (Wi-Fi or mobile data)."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    completionPromptTask = null
+                    task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
+                        requestDriveUpload(task.id, path, allowMetered = true)
+                    }
+                }) {
+                    Icon(
+                        Icons.Default.CloudUpload,
+                        contentDescription = null
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("Upload to Drive")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { completionPromptTask = null }) {
+                    Text("Done")
+                }
+            }
+        )
     }
 }
 

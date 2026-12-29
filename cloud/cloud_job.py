@@ -12,6 +12,8 @@ Job JSON (passed with --job-json or stdin):
   "format_args": ["-f", "...", "--merge-output-format", "mp4"],
   "is_thumbnail": false,
   "thumbnail_url": "https://...",
+  "is_direct": false,
+  "direct_ext": "jpg",
   "remote_dir": "gdrive:TanaKosam"
 }
 
@@ -226,7 +228,62 @@ def main():
     tmp_dir = tempfile.mkdtemp(prefix="tanakosam_job_", dir=tmp_root)
     write_progress(args.progress_file, "starting", 1.0, "Starting cloud job")
     try:
-        if job.get("is_thumbnail"):
+        if job.get("is_direct"):
+            url = job.get("url")
+            if not url:
+                raise RuntimeError("No direct media URL")
+            write_progress(args.progress_file, "downloading", 15.0, "Downloading file on cloud")
+            headers = {
+                "User-Agent": UA,
+                "Accept": "image/*,video/*,audio/*,*/*;q=0.8",
+            }
+            if "instagram" in url or "cdninstagram" in url or "fbcdn" in url:
+                headers["Referer"] = "https://www.instagram.com/"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                disp = (resp.headers.get("Content-Disposition") or "").lower()
+                ext = re.sub(r"[^a-z0-9]", "", (job.get("direct_ext") or "").lower())[:8]
+                if not ext:
+                    path = url.split("?", 1)[0].split("#", 1)[0].lower()
+                    m = re.search(r"\.([a-z0-9]{2,5})$", path)
+                    if m:
+                        ext = m.group(1)
+                if not ext:
+                    if "png" in ctype:
+                        ext = "png"
+                    elif "webp" in ctype:
+                        ext = "webp"
+                    elif "gif" in ctype:
+                        ext = "gif"
+                    elif "jpeg" in ctype or "jpg" in ctype:
+                        ext = "jpg"
+                    elif "mp4" in ctype or "video/" in ctype:
+                        ext = "mp4"
+                    elif "audio/" in ctype or "mpeg" in ctype:
+                        ext = "mp3"
+                    elif ".png" in disp:
+                        ext = "png"
+                    elif ".webp" in disp:
+                        ext = "webp"
+                    else:
+                        ext = "jpg"
+                dst = os.path.join(tmp_dir, "%s.%s" % (sanitize_name(job.get("title"), "download"), ext))
+                total = resp.content_length or -1
+                done = 0
+                with open(dst, "wb") as f:
+                    while True:
+                        chunk = resp.read(128 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        if total > 0:
+                            pct = min(70.0, done * 70.0 / total)
+                            write_progress(args.progress_file, "downloading", pct, "Downloading file on cloud")
+            write_progress(args.progress_file, "uploading", 75.0, "Uploading to Google Drive")
+            remote = upload_to_drive(dst, remote_dir, args.progress_file)
+        elif job.get("is_thumbnail"):
             url = job.get("url") or job.get("thumbnail_url")
             if not url:
                 raise RuntimeError("No thumbnail URL")

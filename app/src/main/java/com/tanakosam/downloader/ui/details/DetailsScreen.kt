@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.tanakosam.downloader.TanaKosamApp
+import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
@@ -76,6 +77,7 @@ import com.tanakosam.downloader.ui.common.DriveConnectDialog
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.domain.model.PlaylistEntry
 import com.tanakosam.downloader.ui.common.formatBytes
+import org.json.JSONArray
 
 private enum class FormatCategory(val title: String, val subtitle: String) {
     VIDEO_AUDIO("Video + Audio", "Video with sound, one merged file"),
@@ -92,8 +94,14 @@ private data class DriveUploadRequest(
     val formatLabel: String,
     val isAudioOnly: Boolean,
     val audioFormat: String?,
-    val playlistEntries: List<PlaylistEntry> = emptyList()
+    val playlistEntries: List<PlaylistEntry> = emptyList(),
+    val sizeBytes: Long? = null,
+    val ext: String? = null
 )
+
+// GitHub Actions runners have ~14 GB of temporary disk; keep cloud jobs to 10 GB and
+// fall back to a normal local download (using the user's own internet) above that.
+private const val CLOUD_MAX_BYTES = 10L * 1024L * 1024L * 1024L
 
 private val THUMBNAIL_OPTION = FormatOption(
     formatId = DownloadManager.THUMBNAIL_FORMAT_ID,
@@ -125,7 +133,8 @@ fun DetailsScreen(
     var category by remember(url) { mutableStateOf<FormatCategory?>(null) }
     var categoryExpanded by remember { mutableStateOf(false) }
     var pendingDriveUpload by remember { mutableStateOf<DriveUploadRequest?>(null) }
-    var wifiBlockedRequest by remember { mutableStateOf<DriveUploadRequest?>(null) }
+    var tooLargeRequest by remember { mutableStateOf<DriveUploadRequest?>(null) }
+    var cloudNotConfigured by remember { mutableStateOf(false) }
 
     LaunchedEffect(url) {
         vm.load(url)
@@ -159,37 +168,106 @@ fun DetailsScreen(
         onOpenDownloads()
     }
 
-    // Once Google sign-in succeeds, automatically start the requested Drive upload.
-    LaunchedEffect(driveAuth, pendingDriveUpload) {
-        val req = pendingDriveUpload
-        if (req != null && driveAuth is DriveAuthState.Success) {
-            pendingDriveUpload = null
-            if (DriveManager.isOnUnmeteredNetwork()) {
-                enqueueRequest(req, uploadToDrive = true)
-            } else {
-                wifiBlockedRequest = req
-            }
+    fun screenshotExtension(formatId: String): String {
+        val lower = formatId.substringBefore('?').substringBefore('#').lowercase()
+        return when {
+            lower.endsWith(".png") -> "png"
+            lower.endsWith(".webp") -> "webp"
+            lower.endsWith(".gif") -> "gif"
+            else -> "jpg"
         }
     }
 
+    fun submitCloudUpload(req: DriveUploadRequest) {
+        when {
+            req.playlistEntries.isNotEmpty() -> {
+                // One GitHub Actions job per playlist entry; each video is uploaded to Drive
+                // from GitHub's runner, so the phone only sends small JSON status polls.
+                req.playlistEntries.forEach { entry ->
+                    CloudManager.submit(
+                        context = context,
+                        url = entry.url,
+                        title = entry.title,
+                        thumbnail = req.thumbnail,
+                        formatId = req.formatId,
+                        formatLabel = req.formatLabel,
+                        isAudioOnly = req.isAudioOnly,
+                        audioFormat = req.audioFormat,
+                        sizeHintBytes = 0L
+                    )
+                }
+            }
+            req.formatId.startsWith("images:") -> {
+                val arr = runCatching {
+                    JSONArray(req.formatId.removePrefix("images:"))
+                }.getOrNull()
+                val urls = arr?.let { a ->
+                    (0 until a.length()).mapNotNull { i -> a.optString(i).takeIf { it.isNotBlank() } }
+                } ?: emptyList()
+                urls.forEachIndexed { index, imageUrl ->
+                    CloudManager.submit(
+                        context = context,
+                        url = imageUrl,
+                        title = if (urls.size > 1) "${req.title}_${index + 1}" else req.title,
+                        thumbnail = imageUrl,
+                        formatId = "image:$imageUrl",
+                        formatLabel = req.formatLabel,
+                        isAudioOnly = false,
+                        audioFormat = null,
+                        sizeHintBytes = 0L,
+                        directExt = screenshotExtension(imageUrl)
+                    )
+                }
+            }
+            else -> {
+                CloudManager.submit(
+                    context = context,
+                    url = req.url,
+                    title = req.title,
+                    thumbnail = req.thumbnail,
+                    formatId = req.formatId,
+                    formatLabel = req.formatLabel,
+                    isAudioOnly = req.isAudioOnly,
+                    audioFormat = req.audioFormat,
+                    sizeHintBytes = req.sizeBytes ?: 0L,
+                    directExt = req.ext
+                )
+            }
+        }
+        onOpenDownloads()
+    }
+
     fun startDriveUpload(req: DriveUploadRequest) {
-        // "Upload to Google Drive" downloads the video and then uploads it. Keep that whole
-        // flow Wi-Fi-only so tapping it never spends the user's mobile data. A video already
-        // downloaded with "Download now" can still be uploaded manually from Downloads.
-        if (!DriveManager.isOnUnmeteredNetwork()) {
-            wifiBlockedRequest = req
+        // Files over 10 GB are too big for GitHub's runners. Warn the user that the download
+        // will use their own internet (Wi-Fi or mobile data), then download locally.
+        if (req.playlistEntries.isEmpty() && (req.sizeBytes ?: 0L) > CLOUD_MAX_BYTES) {
+            tooLargeRequest = req
+            return
+        }
+        val settings = TanaKosamApp.instance.settings
+        if (settings.cloudWorkerUrl.isBlank() || settings.cloudApiKey.isBlank()) {
+            cloudNotConfigured = true
             return
         }
         if (DriveManager.hasConfig()) {
-            enqueueRequest(req, uploadToDrive = true)
+            submitCloudUpload(req)
         } else {
-            // Not connected yet: open the Google Drive sign-in page in the browser and
-            // continue the upload automatically when the user comes back signed in.
+            // Not connected yet: open the Google Drive sign-in page and continue with the
+            // GitHub cloud upload automatically when the user comes back signed in.
             if (driveAuth is DriveAuthState.Success || driveAuth is DriveAuthState.Error) {
                 DriveManager.resetAuthState()
             }
             pendingDriveUpload = req
             DriveManager.startBrowserAuth()
+        }
+    }
+
+    // Once Google sign-in succeeds, send the requested upload to the GitHub cloud relay.
+    LaunchedEffect(driveAuth, pendingDriveUpload) {
+        val req = pendingDriveUpload
+        if (req != null && driveAuth is DriveAuthState.Success) {
+            pendingDriveUpload = null
+            submitCloudUpload(req)
         }
     }
 
@@ -302,7 +380,9 @@ fun DetailsScreen(
                                         formatLabel = selected.label,
                                         isAudioOnly = selected.isAudioOnly,
                                         audioFormat = audioFormat,
-                                        playlistEntries = meta.playlistEntries
+                                        playlistEntries = meta.playlistEntries,
+                                        sizeBytes = selected.fileSizeBytes,
+                                        ext = selected.ext
                                     )
                                 )
                             },
@@ -940,33 +1020,46 @@ fun DetailsScreen(
         DriveConnectDialog(onCancel = { pendingDriveUpload = null })
     }
 
-    wifiBlockedRequest?.let { req ->
+    tooLargeRequest?.let { req ->
         AlertDialog(
-            onDismissRequest = { wifiBlockedRequest = null },
-            title = { Text("Connect to Wi-Fi for Google Drive") },
+            onDismissRequest = { tooLargeRequest = null },
+            title = { Text("File is over 10 GB") },
             text = {
                 Text(
-                    "Upload to Google Drive downloads the video and uploads it, so it is Wi-Fi only and won't use your mobile data.\n\n" +
-                        "Connect to Wi-Fi and try again, or download the video locally with Download now and upload it later from Downloads."
+                    "GitHub cloud can't handle files over 10 GB. Downloading it locally will use your own internet (Wi-Fi or mobile data). You can upload it to Google Drive after it finishes."
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    wifiBlockedRequest = null
+                    tooLargeRequest = null
                     enqueueRequest(req, uploadToDrive = false)
                 }) {
                     Text("Download locally")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { wifiBlockedRequest = null }) {
+                TextButton(onClick = { tooLargeRequest = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (cloudNotConfigured) {
+        AlertDialog(
+            onDismissRequest = { cloudNotConfigured = false },
+            title = { Text("Cloud upload unavailable") },
+            text = {
+                Text("This build has no cloud relay configured. Use Download now, then Upload to Drive from Downloads.")
+            },
+            confirmButton = {
+                TextButton(onClick = { cloudNotConfigured = false }) {
                     Text("OK")
                 }
             }
         )
     }
 }
-
 private fun formatDuration(seconds: Long?): String? {
     if (seconds == null || seconds <= 0) return null
 

@@ -56,7 +56,7 @@ write access to the repo.
 
 Create a fine-grained personal access token limited to the `ranakosamm` repository with
 **Actions: read and write** (and metadata read). Put it in the worker environment as
-`GITHUB_TOKEN`. Also set `GITHUB_REPO=gattarakesh-star/ranakosamm`.
+`GITHUB_TOKEN`. Also set `GITHUB_REPO=gattarakesh-star/tanakosamm`.
 
 > Note: free GitHub Actions on public repositories is unlimited. If the repository is ever
 > made private, the free minutes/billing limits apply. Each job installs ffmpeg/rclone/yt-dlp,
@@ -75,7 +75,7 @@ export HOST=127.0.0.1          # phone-only; use 0.0.0.0 on a server
 export PORT=8080
 export GH_ONLY=1
 export GITHUB_TOKEN='github_pat_...'
-export GITHUB_REPO='gattarakesh-star/ranakosamm'
+export GITHUB_REPO='gattarakesh-star/tanakosamm'
 export GH_ENCRYPT_PUBLIC_KEY="$HOME/tanakosam-cloud-keys/cloud_public.pem"
 export WORKER_WORK_DIR="$PREFIX/tmp/tanakosam_worker"
 python3 cloud/worker.py
@@ -122,7 +122,7 @@ WorkingDirectory=/opt/tanakosam
 Environment=WORKER_API_KEY=change-me-to-a-long-random-string
 Environment=PORT=8080
 Environment=GITHUB_TOKEN=github_pat_xxx
-Environment=GITHUB_REPO=gattarakesh-star/ranakosamm
+Environment=GITHUB_REPO=gattarakesh-star/tanakosamm
 Environment=GH_WORKFLOW=cloud-download.yml
 Environment=GH_REF=main
 Environment=GH_ENCRYPT_PUBLIC_KEY=/opt/tanakosam/cloud_public.pem
@@ -230,3 +230,19 @@ Response: `{"job_id": "ab12...", "route": "github" | "oracle"}`.
   not sent in clear text over the internet.
 - The worker never stores Drive tokens on disk beyond the per-job `0600` rclone config in a
   temporary directory that is deleted afterwards.
+
+
+## Cloudflare Worker relay (current app default)
+
+The app now uses `cloud/cloudflare-worker.js` on Cloudflare Workers instead of a self-hosted worker:
+
+- Worker URL: `https://tanakosam-cloud.gattarakesh.workers.dev` (baked into the APK from gitignored `local.properties`).
+- Worker secrets: `GITHUB_TOKEN` (fine-grained Actions:write PAT) and `WORKER_API_KEY` (invite key).
+- Flow: app POSTs `/api/jobs` -> Worker encrypts Drive token + OAuth client fields -> triggers the
+  GitHub Actions workflow -> app polls `/api/jobs/<id>` -> GitHub runner downloads and uploads to
+  the user's Google Drive.
+- Files over 10 GB are not sent to GitHub cloud; the app warns and downloads locally using the
+  user's own internet.
+- Direct media URLs (photos, direct audio/video links) are downloaded on the runner with a plain
+  HTTP request (`is_direct` / `direct_ext` workflow inputs).
+- Update popup release notes should be kept to 3-4 short bullet points.

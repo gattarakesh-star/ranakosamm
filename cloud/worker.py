@@ -365,7 +365,13 @@ def encrypt_for_workflow(token_json):
 def run_github_job(job_id, body, token_json):
     try:
         update_job(job_id, status="queued", progress=5.0, message="Sending job to GitHub cloud")
-        enc_key, enc_token = encrypt_for_workflow(token_json)
+        token_obj = json.loads(token_json)
+        payload_json = json.dumps({
+            "token": token_obj,
+            "client_id": str(body.get("drive_client_id") or ""),
+            "client_secret": str(body.get("drive_client_secret") or ""),
+        })
+        enc_key, enc_token = encrypt_for_workflow(payload_json)
         format_args = body.get("format_args") or []
         inputs = {
             "job_id": job_id,

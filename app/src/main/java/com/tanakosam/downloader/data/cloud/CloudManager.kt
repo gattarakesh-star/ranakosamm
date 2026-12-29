@@ -77,7 +77,8 @@ object CloudManager {
         formatLabel: String,
         isAudioOnly: Boolean,
         audioFormat: String?,
-        sizeHintBytes: Long
+        sizeHintBytes: Long,
+        directExt: String? = null
     ): DownloadTask {
         val ctx = appContext ?: context.applicationContext.also {
             appContext = it
@@ -103,7 +104,7 @@ object CloudManager {
         )
         _tasks.update { listOf(task) + it }
         persist()
-        scope.launch { startJob(ctx, task) }
+        scope.launch { startJob(ctx, task, directExt) }
         return task
     }
 
@@ -132,7 +133,7 @@ object CloudManager {
         persist()
     }
 
-    private suspend fun startJob(ctx: Context, task: DownloadTask) {
+    private suspend fun startJob(ctx: Context, task: DownloadTask, directExt: String? = null) {
         try {
             val settings = TanaKosamApp.instance.settings
             val base = settings.cloudWorkerUrl.trim().trimEnd('/')
@@ -141,8 +142,8 @@ object CloudManager {
                 failTask(task.id, "Cloud worker is not set up. Open Settings → Cloud upload.")
                 return
             }
-            val tokenJson = readDriveToken(ctx)
-            if (tokenJson == null) {
+            val driveAuth = readDriveAuth(ctx)
+            if (driveAuth == null) {
                 failTask(task.id, "Connect Google Drive in Settings first.")
                 return
             }
@@ -151,7 +152,17 @@ object CloudManager {
                 failTask(task.id, "No thumbnail available for this video.")
                 return
             }
-            val formatArgs = if (isThumbnail) {
+            // Direct media (photo/direct link) is downloaded on the GitHub runner with a plain
+            // HTTP request; regular videos/audio/thumbnails use yt-dlp.
+            val directUrl = when {
+                task.formatId?.startsWith("image:") == true ->
+                    task.formatId.removePrefix("image:")
+                task.formatId?.startsWith("direct:") == true ->
+                    task.formatId.removePrefix("direct:")
+                else -> null
+            }
+            val isDirect = !directUrl.isNullOrBlank()
+            val formatArgs = if (isThumbnail || isDirect) {
                 emptyList()
             } else {
                 DownloadManager.buildYtDlpFormatArgs(
@@ -159,14 +170,18 @@ object CloudManager {
                 )
             }
             val body = JSONObject().apply {
-                put("url", task.url)
+                put("url", if (isDirect) directUrl else task.url)
                 put("title", task.title)
                 put("thumbnail_url", task.thumbnail ?: "")
                 put("format_id", task.formatId ?: "")
                 put("format_label", task.formatLabel)
                 put("is_thumbnail", isThumbnail)
+                put("is_direct", isDirect)
+                put("direct_ext", directExt ?: "")
                 put("format_args", JSONArray(formatArgs))
-                put("drive_token", JSONObject(tokenJson))
+                put("drive_token", JSONObject(driveAuth.tokenJson))
+                put("drive_client_id", driveAuth.clientId)
+                put("drive_client_secret", driveAuth.clientSecret)
                 put("size_hint_bytes", task.cloudSizeHint)
             }
             val (code, obj) = httpJson("POST", "$base/api/jobs", apiKey, body)
@@ -234,7 +249,7 @@ object CloudManager {
                 // transient network error: keep polling quietly
                 Log.d(TAG, "poll error: ${e.message}")
             }
-            delay(3000)
+            delay(5000)
         }
     }
 
@@ -303,6 +318,8 @@ object CloudManager {
         code == 401 -> "Wrong cloud invite key (Settings → Cloud upload)"
         msg.contains("invite key", true) -> "Wrong cloud invite key (Settings → Cloud upload)"
         msg.contains("WORKER_API_KEY", true) -> "Cloud worker is not configured yet"
+        code == 413 || msg.contains("over 10 GB", true) ->
+            "File is over 10 GB. Download it locally and upload from Downloads."
         else -> msg
     }
 
@@ -312,14 +329,29 @@ object CloudManager {
 
     // ---- Drive token + persistence ------------------------------------------------
 
-    private fun readDriveToken(ctx: Context): String? = runCatching {
+    private data class CloudDriveAuth(
+        val tokenJson: String,
+        val clientId: String,
+        val clientSecret: String
+    )
+
+    private fun readDriveAuth(ctx: Context): CloudDriveAuth? = runCatching {
         val f = File(ctx.filesDir, "rclone/rclone.conf")
         if (!f.exists()) return null
-        val line = f.readLines().firstOrNull { it.trim().startsWith("token") && it.contains("{") }
+        val lines = f.readLines()
+        val clientId = lines.firstOrNull { it.trim().startsWith("client_id") }
+            ?.substringAfter("=")?.trim().orEmpty()
+        val clientSecret = lines.firstOrNull { it.trim().startsWith("client_secret") }
+            ?.substringAfter("=")?.trim().orEmpty()
+        val line = lines.firstOrNull { it.trim().startsWith("token") && it.contains("{") }
             ?: return null
         val json = line.substring(line.indexOf('{'), line.lastIndexOf('}') + 1)
         val obj = JSONObject(json)
-        if (obj.optString("access_token").isBlank() && obj.optString("refresh_token").isBlank()) null else obj.toString()
+        if (obj.optString("access_token").isBlank() && obj.optString("refresh_token").isBlank()) {
+            null
+        } else {
+            CloudDriveAuth(obj.toString(), clientId, clientSecret)
+        }
     }.getOrNull()
 
     private fun prefs(ctx: Context) =

@@ -16,23 +16,9 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 25
-        versionName = "1.16.5"
+        versionCode = 26
+        versionName = "1.16.6"
 
-        // Optional build-time defaults for cloud upload (Oracle worker). Example:
-        //   gradle assembleRelease -Ptanakosam.cloudWorkerUrl=https://your-vm:8080 -Ptanakosam.cloudApiKey=secret
-        val cloudWorkerUrl = (project.findProperty("tanakosam.cloudWorkerUrl") as String? ?: "")
-            .replace("\\", "\\\\").replace("\"", "\\\"")
-        val cloudApiKey = (project.findProperty("tanakosam.cloudApiKey") as String? ?: "")
-            .replace("\\", "\\\\").replace("\"", "\\\"")
-        buildConfigField("String", "CLOUD_WORKER_URL", "\"$cloudWorkerUrl\"")
-        buildConfigField("String", "CLOUD_API_KEY", "\"$cloudApiKey\"")
-
-        // Own Google OAuth "Desktop app" client for Drive sign-in (rclone uses its shared
-        // client by default, which Google rate-limits). Stored in gitignored local.properties
-        // so the client secret is not published in the repo:
-        //   tanakosam.driveClientId=...apps.googleusercontent.com
-        //   tanakosam.driveClientSecret=...
         val localProps = Properties().apply {
             val localFile = rootProject.file("local.properties")
             if (localFile.exists()) {
@@ -42,6 +28,19 @@ android {
         fun secretValue(key: String): String =
             (project.findProperty(key) as String? ?: localProps.getProperty(key) ?: "")
                 .replace("\\", "\\\\").replace("\"", "\\\"")
+
+        // Cloud upload relay (Cloudflare Worker) defaults baked into the APK from the
+        // gitignored local.properties or -Ptanakosam.cloudWorkerUrl / -Ptanakosam.cloudApiKey.
+        val cloudWorkerUrl = secretValue("tanakosam.cloudWorkerUrl")
+        val cloudApiKey = secretValue("tanakosam.cloudApiKey")
+        buildConfigField("String", "CLOUD_WORKER_URL", "\"$cloudWorkerUrl\"")
+        buildConfigField("String", "CLOUD_API_KEY", "\"$cloudApiKey\"")
+
+        // Own Google OAuth "Desktop app" client for Drive sign-in (rclone uses its shared
+        // client by default, which Google rate-limits). Stored in gitignored local.properties
+        // so the client secret is not published in the repo:
+        //   tanakosam.driveClientId=...apps.googleusercontent.com
+        //   tanakosam.driveClientSecret=...
         buildConfigField("String", "DRIVE_CLIENT_ID", "\"${secretValue("tanakosam.driveClientId")}\"")
         buildConfigField("String", "DRIVE_CLIENT_SECRET", "\"${secretValue("tanakosam.driveClientSecret")}\"")
 
