@@ -41,6 +41,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
+import kotlinx.coroutines.asCoroutineDispatcher
 
 object DownloadManager {
     private const val TAG = "DownloadManager"
@@ -58,6 +60,21 @@ object DownloadManager {
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
 
     private val semaphore = Semaphore(2)
+
+    // All DB writes go through one thread so a queued progress write can never overwrite a
+    // newer terminal state (COMPLETED / FAILED / CANCELED).
+    private val dbDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    private val dbScope = CoroutineScope(SupervisorJob() + dbDispatcher)
+    private val lastDbWrite = ConcurrentHashMap<String, Long>()
+
+    /** Tracks multi-part (video + audio) downloads so progress is combined into one 0-100% bar. */
+    private data class ProgressTracker(
+        val parts: Int,
+        var phase: Int = 0,
+        var lastPercent: Float = -1f,
+        var currentFile: String? = null
+    )
+    private val progressTrackers = ConcurrentHashMap<String, ProgressTracker>()
 
     private lateinit var db: AppDatabase
     private var dbReady = false
@@ -146,17 +163,20 @@ object DownloadManager {
         )
         if (uploadToDrive) autoDriveUploadIds.add(task.id)
         _tasks.update { listOf(task) + it }
-        scope.launch { db.downloadDao().insert(toEntity(task)) }
+        dbScope.launch { runCatching { db.downloadDao().insert(toEntity(task)) } }
+        ensureForegroundService(context)
         scope.launch { runTask(context.applicationContext, task.id) }
-        // Keep downloads alive in background via foreground service
+        return task
+    }
+
+    /** Keeps the app process alive while downloads run in the background. */
+    private fun ensureForegroundService(context: Context) {
         try {
-            context.applicationContext.startForegroundService(
-                Intent(context.applicationContext, DownloadService::class.java)
-            )
+            val appContext = context.applicationContext
+            appContext.startForegroundService(Intent(appContext, DownloadService::class.java))
         } catch (e: Exception) {
             Log.w(TAG, "Could not start foreground service", e)
         }
-        return task
     }
 
     /**
@@ -194,20 +214,14 @@ object DownloadManager {
             created += task
         }
         _tasks.update { list -> created + list }
-        scope.launch {
+        dbScope.launch {
             for (task in created) {
                 runCatching { db.downloadDao().insert(toEntity(task)) }
             }
         }
+        ensureForegroundService(appContext)
         for (task in created) {
             scope.launch { runTask(appContext, task.id) }
-        }
-        try {
-            appContext.startForegroundService(
-                Intent(appContext, DownloadService::class.java)
-            )
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not start foreground service", e)
         }
         return created.size
     }
@@ -223,7 +237,11 @@ object DownloadManager {
     fun retry(context: Context, taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
         if (task.status == DownloadStatus.FAILED || task.status == DownloadStatus.CANCELED) {
-            update(taskId) { it.copy(status = DownloadStatus.QUEUED, progress = 0f, error = null, speed = "", eta = "", outputPath = null) }
+            progressTrackers.remove(taskId)
+            update(taskId) { it.copy(status = DownloadStatus.QUEUED, progress = 0f, error = null, speed = "", eta = "", outputPath = null, downloadedText = "") }
+            // A previous failure stopped DownloadService; restart it so a retried long
+            // download is not killed if the user switches apps.
+            ensureForegroundService(context)
             scope.launch { runTask(context.applicationContext, taskId) }
         }
     }
@@ -233,6 +251,7 @@ object DownloadManager {
             val current = _tasks.value.find { it.id == taskId } ?: return@withPermit
             if (current.status == DownloadStatus.CANCELED) return@withPermit
             update(taskId) { it.copy(status = DownloadStatus.RUNNING, error = null) }
+            ensureForegroundService(context)
 
             if (current.formatId == THUMBNAIL_FORMAT_ID) {
                 runThumbnailDownload(context, taskId, current)
@@ -328,7 +347,10 @@ object DownloadManager {
             }
         }
         _tasks.update { list -> list.filter { it.id != taskId } }
-        scope.launch { db.downloadDao().delete(toEntity(task)) }
+        progressTrackers.remove(taskId)
+        lastDbWrite.remove(taskId)
+        val entity = toEntity(task)
+        dbScope.launch { runCatching { db.downloadDao().delete(entity) } }
     }
 
     private fun buildFormatOptions(request: YoutubeDLRequest, task: DownloadTask) {
@@ -444,11 +466,72 @@ object DownloadManager {
         return args
     }
 
+    /** Number of separate yt-dlp downloads (video + audio) a task needs. */
+    private fun expectedParts(task: DownloadTask): Int {
+        if (task.isAudioOnly) return 1
+        val f = task.formatId?.trim().orEmpty()
+        if (f.isEmpty() || f == "best") return 2
+        if (f.startsWith("single:") || f.startsWith("plaudio:")) return 1
+        if (f.startsWith("plvideo:")) return 2
+        for (prefix in listOf("merge:", "mergewebm:", "mergemp3:", "mergeopus:", "mergeopust:")) {
+            if (f.startsWith(prefix)) {
+                return if (f.removePrefix(prefix).contains("+")) 2 else 1
+            }
+        }
+        if (f.startsWith("audio") || f.startsWith("thumbnail") || f.startsWith("image:") ||
+            f.startsWith("images:") || f.startsWith("direct:")
+        ) return 1
+        // Legacy plain format ids are combined with "+bestaudio" by buildYtDlpFormatArgs.
+        return 2
+    }
+
+    private fun parseProgressFile(line: String): String? {
+        val trimmed = line.trim()
+        if (trimmed.startsWith("FILE:")) {
+            return trimmed.removePrefix("FILE:").trim().takeIf { it.isNotEmpty() }
+        }
+        val destMarker = "[download] Destination:"
+        val idx = trimmed.indexOf(destMarker)
+        if (idx >= 0) {
+            return trimmed.substring(idx + destMarker.length).trim().takeIf { it.isNotEmpty() }
+        }
+        return null
+    }
+
     private fun onProgress(taskId: String, p: DownloadProgress) {
+        val task = _tasks.value.find { it.id == taskId }
+        val parts = if (task != null) expectedParts(task) else 1
+        val rawPct = p.percent.coerceIn(0f, 100f)
+        var overall = rawPct
+        if (parts > 1) {
+            // Video and audio are downloaded as separate files, each reporting 0-100%.
+            // Track which part is downloading so the UI shows one continuous bar:
+            // video = 0-50%, audio = 50-100%, then 99% while merging.
+            val tracker = progressTrackers.computeIfAbsent(taskId) { ProgressTracker(parts) }
+            val newFile = parseProgressFile(p.line)
+            if (newFile != null) {
+                if (tracker.currentFile != null && tracker.currentFile != newFile &&
+                    tracker.phase < parts - 1
+                ) {
+                    tracker.phase += 1
+                    tracker.lastPercent = -1f
+                }
+                tracker.currentFile = newFile
+            }
+            if (tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent &&
+                tracker.phase < parts - 1
+            ) {
+                // Next part started (or redirect/retry restarted lower): advance phase.
+                tracker.phase += 1
+                tracker.lastPercent = -1f
+            }
+            tracker.lastPercent = rawPct
+            overall = ((tracker.phase + rawPct / 100f) / parts * 100f).coerceIn(0f, 99.9f)
+        }
         update(taskId) {
             it.copy(
                 status = if (it.status == DownloadStatus.CANCELED) it.status else DownloadStatus.RUNNING,
-                progress = p.percent.coerceIn(0f, 100f),
+                progress = overall,
                 // Progress summary headers carry no speed/ETA; keep the last value instead of
                 // flickering back to "Downloading" between progress lines.
                 speed = p.speed.ifBlank { it.speed },
@@ -459,7 +542,36 @@ object DownloadManager {
     }
 
     private fun update(taskId: String, block: (DownloadTask) -> DownloadTask) {
-        _tasks.update { list -> list.map { if (it.id == taskId) block(it) else it } }
+        var before: DownloadTask? = null
+        var after: DownloadTask? = null
+        _tasks.update { list ->
+            list.map {
+                if (it.id == taskId) {
+                    val updated = block(it)
+                    before = it
+                    after = updated
+                    updated
+                } else it
+            }
+        }
+        val old = before ?: return
+        val new = after ?: return
+        if (new.status == DownloadStatus.COMPLETED || new.status == DownloadStatus.FAILED ||
+            new.status == DownloadStatus.CANCELED
+        ) {
+            progressTrackers.remove(taskId)
+        }
+        if (!::db.isInitialized) return
+        val now = System.currentTimeMillis()
+        val terminal = new.status == DownloadStatus.COMPLETED ||
+            new.status == DownloadStatus.FAILED || new.status == DownloadStatus.CANCELED
+        val statusChanged = old.status != new.status
+        val last = lastDbWrite[taskId] ?: 0L
+        if (terminal || statusChanged || now - last >= 1000L) {
+            lastDbWrite[taskId] = now
+            val entity = toEntity(new)
+            dbScope.launch { runCatching { db.downloadDao().insert(entity) } }
+        }
     }
 
     private suspend fun updateDb(taskId: String, block: (DownloadTask) -> DownloadTask) {

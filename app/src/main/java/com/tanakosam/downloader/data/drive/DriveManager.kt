@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.tanakosam.downloader.BuildConfig
 import java.io.File
 import java.util.Locale
@@ -136,20 +137,35 @@ object DriveManager {
             current is DriveAuthState.WaitingForBrowser
         ) return
         val generation = ++authGeneration
+        _auth.value = DriveAuthState.Starting
+        // Keep the process alive while the browser is in front; otherwise Android's app
+        // freezer can freeze rclone's localhost callback server, making the browser's redirect
+        // fail with "site can't be reached".
+        startAuthService()
         scope.launch {
-            _auth.value = DriveAuthState.Starting
             val result = runCatching {
                 withContext(Dispatchers.IO) { runBrowserAuthBlocking(generation) }
             }
-            result.fold(
-                onSuccess = { state -> _auth.value = state },
-                onFailure = { e ->
-                    if (generation == authGeneration) {
+            if (generation == authGeneration) {
+                result.fold(
+                    onSuccess = { state -> _auth.value = state },
+                    onFailure = { e ->
                         _auth.value = DriveAuthState.Error(e.message ?: "Google sign-in failed")
                     }
-                }
-            )
+                )
+                stopAuthService()
+            }
         }
+    }
+
+    private fun startAuthService() {
+        runCatching {
+            ContextCompat.startForegroundService(ctx(), Intent(ctx(), DriveAuthService::class.java))
+        }.onFailure { Log.w(TAG, "Could not start Drive auth service", it) }
+    }
+
+    private fun stopAuthService() {
+        runCatching { ctx().stopService(Intent(ctx(), DriveAuthService::class.java)) }
     }
 
     private fun runBrowserAuthBlocking(generation: Int): DriveAuthState {
@@ -176,7 +192,7 @@ object DriveManager {
         try {
             val timeout = Thread {
                 try {
-                    if (!proc.waitFor(5, TimeUnit.MINUTES)) {
+                    if (!proc.waitFor(10, TimeUnit.MINUTES)) {
                         Log.w(TAG, "rclone authorize timed out")
                         proc.destroy()
                     }
@@ -219,7 +235,7 @@ object DriveManager {
             _status.value = DriveStatus(connected = true, quotaText = fetchQuota())
             return DriveAuthState.Success
         } finally {
-            authProcess = null
+            if (authProcess === proc) authProcess = null
             watch?.interrupt()
             if (proc.isAlive) proc.destroy()
         }
@@ -229,6 +245,7 @@ object DriveManager {
         authGeneration++
         authProcess?.let { if (it.isAlive) it.destroy() }
         authProcess = null
+        stopAuthService()
         if (_auth.value is DriveAuthState.Starting ||
             _auth.value is DriveAuthState.WaitingForBrowser ||
             _auth.value is DriveAuthState.Finishing
