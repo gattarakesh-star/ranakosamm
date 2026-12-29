@@ -6,11 +6,29 @@ on:
 jobs:
   diag:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3, 4]
+        include:
+          - client: tv_simply
+            fam: "-4"
+            tag: tv_simply_v4_a
+          - client: tv_simply
+            fam: "-4"
+            tag: tv_simply_v4_b
+          - client: tv_samsung
+            fam: "-4"
+            tag: tv_samsung_v4
+          - client: tv_samsung
+            fam: "-6"
+            tag: tv_samsung_v6
+          - client: web_embedded
+            fam: "-4"
+            tag: web_embedded_v4
+          - client: default
+            fam: "-4"
+            tag: default_v4
     steps:
       - uses: actions/checkout@v4
       - name: Install tools
@@ -34,4 +52,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cloudflare-warp
       - name: Diagnose
+        env:
+          CLIENT: ${{ matrix.client }}
+          FAM: ${{ matrix.fam }}
+          TAG: ${{ matrix.tag }}
         run: bash .github/test-diag.sh
