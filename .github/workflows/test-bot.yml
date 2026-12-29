@@ -11,18 +11,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: tv_simply_loop
+          - name: v4_tv_script
+            ipv6: "0"
             clients: tv_simply
-            list: "0"
-          - name: multi_loop
+          - name: v6_tv_script
+            ipv6: "1"
+            clients: tv_simply
+          - name: v4_multi_script
+            ipv6: "0"
             clients: "tv_simply,web_safari,web,mweb"
-            list: "0"
-          - name: web_safari_loop
-            clients: web_safari
-            list: "1"
-          - name: mweb_loop
-            clients: mweb
-            list: "1"
     steps:
       - name: Install tools
         run: |
@@ -34,16 +31,24 @@ jobs:
           chmod +x "$HOME/.local/bin/yt-dlp"
           curl -fsSL https://deno.land/install.sh | sh
           export PATH="$HOME/.deno/bin:$PATH"
+          echo "node=$(node --version) npm=$(npm --version) deno=$(deno --version | head -1)"
           mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
           curl -fsSL -o /tmp/bg.zip "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
           unzip -oq /tmp/bg.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
           git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
           cd "$HOME/bgutil-ytdlp-pot-provider/server"
-          timeout 150 deno install --allow-scripts=npm:canvas --frozen
+          timeout -k 10 120 npm ci --silent --omit=dev
+          ls "$HOME/bgutil-ytdlp-pot-provider/server/node_modules" | wc -l
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
           sudo apt-get update -qq
           sudo apt-get install -y -qq cloudflare-warp
+          if [ "${{ matrix.ipv6 }}" = "0" ]; then
+            sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1
+            sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1
+            sudo sysctl -w net.ipv6.conf.lo.disable_ipv6=1
+            echo "ipv6 disabled: $(cat /proc/sys/net/ipv6/conf/all/disable_ipv6)"
+          fi
           sudo warp-cli --accept-tos registration new
           sudo warp-cli --accept-tos connect
           for i in 1 2 3 4 5 6 7 8; do
@@ -56,12 +61,7 @@ jobs:
           export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
           set +e
           URL="https://www.youtube.com/watch?v=xGqX4q4j_VQ"
-          if [ "${{ matrix.list }}" = "1" ]; then
-            timeout 90 yt-dlp -v -4 --js-runtimes deno --extractor-args "youtube:player_client=${{ matrix.clients }}" -F "$URL" > /tmp/fmt.log 2>&1
-            echo "FORMAT_EXIT=$?"
-            grep -E "Retrieved|Generating|playability|ERROR|^[0-9]+ |^ID |m3u8|video only|audio only|video, audio|Downloading [0-9]+ format" /tmp/fmt.log | head -80
-          fi
-          for attempt in 1 2 3 4; do
+          for attempt in 1 2 3 4 5 6; do
             echo "========== ATTEMPT $attempt"
             if [ "$attempt" -gt 1 ]; then
               sudo warp-cli --accept-tos disconnect
@@ -77,7 +77,7 @@ jobs:
             timeout 150 yt-dlp -v -4 --js-runtimes deno --extractor-args "youtube:player_client=${{ matrix.clients }}" -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/out-%(id)s.%(ext)s" "$URL" > /tmp/yt.log 2>&1
             rc=$?
             echo "EXIT=$rc"
-            grep -E "ERROR|Sign in|Generating|Retrieved|playability|Destination|100% of|Downloading [0-9]+ format|Invoking http downloader|HTTP Error|WARNING.*pot|SABR|DRM" /tmp/yt.log | cut -c1-400 | tail -25
+            grep -E "ERROR|Sign in|Generating|Retrieved|playability|Destination|100% of|Downloading [0-9]+ format|Invoking http downloader|HTTP Error|WARNING.*pot|SABR|DRM|PO Token Providers" /tmp/yt.log | cut -c1-350 | tail -20
             ls -lh /tmp/out-* 2>/dev/null || true
             if [ "$rc" = "0" ]; then break; fi
           done
