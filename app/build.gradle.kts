@@ -14,8 +14,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 19
-        versionName = "1.15.0"
+        versionCode = 20
+        versionName = "1.16.0"
 
         // Optional build-time defaults for cloud upload (Oracle worker). Example:
         //   gradle assembleRelease -Ptanakosam.cloudWorkerUrl=https://your-vm:8080 -Ptanakosam.cloudApiKey=secret
@@ -119,6 +119,9 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:0.17.2")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.17.2")
     implementation("io.github.junkfood02.youtubedl-android:aria2c:0.17.2")
+    // Already bundled at runtime by youtubedl-android; declared here so the fast YouTube
+    // analyzer can map InnerTube responses with the library's own mapper models at compile time.
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.11.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")

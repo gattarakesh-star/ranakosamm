@@ -260,6 +260,14 @@ object DownloadManager {
                 // youtubedl-android's bundled aria2c (16 connections); yt-dlp falls back to the
                 // built-in downloader automatically for HLS/DASH streams aria2c cannot handle.
                 request.addOption("--downloader", "libaria2c.so")
+                // aria2c's default console readout is block-buffered when stdout is a pipe, so
+                // all progress lines only arrive when the file finishes (bar stuck at 0% until
+                // the end). A 1-second progress summary is flushed every second instead, giving
+                // live percent/speed/ETA updates.
+                request.addOption(
+                    "--downloader-args",
+                    "aria2c:--summary-interval=1 --show-console-readout=false"
+                )
             } else {
                 request.addOption("--concurrent-fragments", "8")
             }
@@ -429,8 +437,10 @@ object DownloadManager {
             it.copy(
                 status = if (it.status == DownloadStatus.CANCELED) it.status else DownloadStatus.RUNNING,
                 progress = p.percent.coerceIn(0f, 100f),
-                speed = p.speed,
-                eta = p.eta,
+                // Progress summary headers carry no speed/ETA; keep the last value instead of
+                // flickering back to "Downloading" between progress lines.
+                speed = p.speed.ifBlank { it.speed },
+                eta = p.eta.ifBlank { it.eta },
                 downloadedText = p.line.take(120)
             )
         }

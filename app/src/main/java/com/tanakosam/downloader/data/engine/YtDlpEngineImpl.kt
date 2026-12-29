@@ -19,7 +19,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.math.abs
 import kotlin.io.copyTo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -44,6 +43,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     )
     private val jsRuntimeFile: File = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so")
     private val sniffer = StreamSniffer(cookiesFile)
+    private val youTubeFast = YouTubeFastAnalyzer(appContext)
 
     private data class CachedMeta(val at: Long, val meta: VideoMeta)
 
@@ -157,10 +157,29 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         val cacheKey = "$cleanUrl|${defaultAudioFormat()}"
         cacheGet(cacheKey)?.let { return@withContext Result.success(it) }
         runCatching {
-            if (!initialized) ensureCoreInitialized()
             if (isSitePlaylistUrl(cleanUrl)) {
+                if (!initialized) ensureCoreInitialized()
                 return@runCatching analyzePlaylist(cleanUrl)
             }
+            // Instant YouTube analysis: a single InnerTube player request (~0.3-0.6s) gives
+            // metadata and direct formats without starting yt-dlp's Python runtime (~3.4s).
+            // Signed-in (cookie) users and any failure fall through to the yt-dlp path below.
+            if (!hasCookies() && youTubeFast.extractVideoId(cleanUrl) != null) {
+                val fastStarted = System.currentTimeMillis()
+                val fastInfo = runCatching { youTubeFast.fetchVideoInfo(cleanUrl) }
+                    .onFailure { Log.w(TAG, "InnerTube analysis failed: ${it.message}") }
+                    .getOrNull()
+                if (fastInfo != null && hasPlayableFormats(fastInfo)) {
+                    val meta = mapToMeta(cleanUrl, fastInfo)
+                    Log.i(
+                        TAG,
+                        "Analyzed ${fastInfo.id} via InnerTube in ${System.currentTimeMillis() - fastStarted}ms " +
+                            "(${meta.formats.size} options)"
+                    )
+                    return@runCatching meta
+                }
+            }
+            if (!initialized) ensureCoreInitialized()
             val isInstagram = InstagramImageExtractor.isInstagramUrl(cleanUrl)
             val primary = runCatching { analyzeWithYtDlp(cleanUrl) }
             val primaryMeta = primary.getOrNull()
@@ -608,7 +627,10 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                     ?: if (etaInSeconds > 0) formatEta(etaInSeconds) else ""
                 onProgress(
                     DownloadProgress(
-                        percent = progress,
+                        // Parse the raw progress line ourselves as well as relying on the
+                        // library: its regexes miss some aria2c / yt-dlp variants and then
+                        // keep returning the previous value (or -1), leaving the bar at 0%.
+                        percent = extractPercent(text) ?: progress,
                         eta = eta,
                         line = text,
                         speed = extractSpeed(text)
@@ -1308,15 +1330,13 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
     private fun heightOf(f: VideoFormat): Int? {
         val actual = f.height.takeIf { it > 0 }
-        // Some YouTube clients (visionos) report cropped display heights (e.g. 1072 for
-        // 1080p, 2068 for 2160p) while format_note still carries the standard label. Prefer
-        // the standard label when it is close to the reported height so options read
-        // "1080p"/"2160p" and 4K options still trigger.
+        // Some YouTube clients report cropped or rotated dimensions (e.g. 1072 for 1080p,
+        // 2068 for 2160p, 608 for 480p, or 1920-high vertical Shorts labelled 1080p) while
+        // format_note still carries the standard quality label. Prefer that label whenever
+        // present so options read "1080p"/"2160p" and 4K options still trigger.
         val noteHeight = RESOLUTION_NOTE.find(f.formatNote.orEmpty())
             ?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
-        if (noteHeight != null && (actual == null || abs(noteHeight - actual) <= maxOf(40, actual / 10))) {
-            return noteHeight
-        }
+        if (noteHeight != null) return noteHeight
         return actual
     }
 
@@ -1530,6 +1550,19 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         val m = (seconds % 3600) / 60
         val s = seconds % 60
         return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+    }
+
+    /** Parses the current percentage from yt-dlp or aria2c progress output lines. */
+    private fun extractPercent(line: String): Float? {
+        // Built-in yt-dlp: "[download]  10.3% of 614.43KiB at 990.35KiB/s ETA 00:00"
+        Regex("""\[download]\s+(\d+(?:\.\d+)?)%""").find(line)?.let {
+            return it.groupValues[1].toFloatOrNull()?.coerceIn(0f, 100f)
+        }
+        // aria2c console readout / summary: "[#e32f1e 96KiB/614KiB(15%) CN:1 DL:52KiB ETA:9s]"
+        Regex("""\((\d+(?:\.\d+)?)%\)""").find(line)?.let {
+            return it.groupValues[1].toFloatOrNull()?.coerceIn(0f, 100f)
+        }
+        return null
     }
 
     private fun extractSpeed(line: String): String {
