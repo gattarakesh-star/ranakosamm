@@ -1,0 +1,79 @@
+name: Test YouTube bot check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: v4_bg_xGq
+            video: xGqX4q4j_VQ
+            v4: "-4"
+            bgutil: true
+            protocol: ""
+          - name: v6_bg_xGq
+            video: xGqX4q4j_VQ
+            v4: ""
+            bgutil: true
+            protocol: ""
+          - name: v4_nobg_xGq
+            video: xGqX4q4j_VQ
+            v4: "-4"
+            bgutil: false
+            protocol: ""
+          - name: v4_bg_jNQ
+            video: jNQXAC9IVRw
+            v4: "-4"
+            bgutil: true
+            protocol: ""
+          - name: v4_bg_wg_xGq
+            video: xGqX4q4j_VQ
+            v4: "-4"
+            bgutil: true
+            protocol: "WireGuard"
+    steps:
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unzip
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/yt-dlp" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+          chmod +x "$HOME/.local/bin/yt-dlp"
+          curl -fsSL https://deno.land/install.sh | sh
+          if [ "${{ matrix.bgutil }}" = "true" ]; then
+            docker run -d --name bgutil-provider --init -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest
+            for i in 1 2 3 4 5 6 7 8; do sleep 2; curl -fsS --max-time 5 http://127.0.0.1:4416/ping && break || true; done; echo
+            mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
+            curl -fsSL -o /tmp/bg.zip "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
+            unzip -oq /tmp/bg.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
+          fi
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          if [ -n "${{ matrix.protocol }}" ]; then
+            sudo warp-cli --accept-tos tunnel protocol set "${{ matrix.protocol }}" || true
+          fi
+          sudo warp-cli --accept-tos registration new
+          sudo warp-cli --accept-tos connect
+          for i in 1 2 3 4 5 6 7 8; do
+            sleep 2
+            if curl -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -q '^warp=on'; then break; fi
+          done
+          echo "--- trace"; curl -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|warp|loc|colo)='
+      - name: Run yt-dlp
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
+          set +e
+          timeout 240 yt-dlp -v ${{ matrix.v4 }} --js-runtimes deno --extractor-args "youtube:player_client=web,mweb,tv,web_safari" -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/out-%(id)s.%(ext)s" "https://www.youtube.com/watch?v=${{ matrix.video }}" > /tmp/yt.log 2>&1
+          rc=$?
+          echo "EXIT=$rc"
+          grep -E "ERROR|Sign in|Generating|PO Token|Retrieved|playability|Destination|100% of|Downloading webpage|client|WARNING|format|video" /tmp/yt.log | tail -80 || true
+          ls -lh /tmp/out-* 2>/dev/null || true
+          exit 0
