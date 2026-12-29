@@ -62,8 +62,10 @@ def friendly_error(text):
     raw = str(text or "")
     low = raw.lower()
     if "not a bot" in low or "sign in to confirm" in low or "cookies for the authentication" in low:
-        return ("YouTube blocked the cloud runner (bot check). Add cookies in "
-                "Settings -> Cookies and retry, or download locally.")
+        return ("YouTube blocked the cloud runner (bot check). Retry the upload, "
+                "add cookies in Settings -> Cookies, or download locally.")
+    if "http error 403" in low or "unable to download video data" in low:
+        return ("YouTube refused the cloud download. Retry the upload or download locally.")
     if "no supported javascript runtime" in low:
         return "Cloud runner could not run YouTube's JavaScript check. Try again or download locally."
     if "requested format is not available" in low:
@@ -174,6 +176,10 @@ def is_bot_check(text):
         or "cookies for the authentication" in low
         or "http error 429" in low
         or "too many requests" in low
+        or "http error 403" in low
+        or "unable to download video data" in low
+        or "login_required" in low
+        or "requested format is not available" in low
     )
 
 
@@ -187,29 +193,34 @@ def warp_cli_path():
     return ""
 
 
-def rotate_warp():
+def rotate_warp(fresh=False):
     """Reconnects Cloudflare WARP to get a fresh egress IP (GitHub runner has passwordless sudo)."""
     warp = warp_cli_path()
     if not warp:
         return False
-    log("rotating Cloudflare WARP egress IP")
-    for action in ("disconnect", "connect"):
+    log("rotating Cloudflare WARP egress IP%s" % (" (fresh registration)" if fresh else ""))
+    actions = [["disconnect"]]
+    if fresh:
+        actions += [["registration", "delete"], ["registration", "new"]]
+    actions += [["connect"]]
+    for action in actions:
         try:
             res = subprocess.run(
-                ["sudo", "-n", warp, "--accept-tos", action],
+                ["sudo", "-n", warp, "--accept-tos"] + action,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 timeout=30,
             )
-            if res.returncode != 0:
-                log("warp-cli %s failed: %s" % (action, (res.stderr or "").strip()[:200]))
-                return False
+            if res.returncode != 0 and action != ["disconnect"]:
+                log("warp-cli %s failed: %s" % (" ".join(action), (res.stderr or "").strip()[:200]))
+                if action != ["registration", "delete"]:
+                    return False
         except Exception as e:
-            log("warp-cli %s error: %s" % (action, e))
+            log("warp-cli %s error: %s" % (" ".join(action), e))
             return False
         time.sleep(1.5)
-    deadline = time.time() + 25
+    deadline = time.time() + 30
     while time.time() < deadline:
         time.sleep(2)
         try:
@@ -264,6 +275,7 @@ def run_ytdlp(job, tmp_dir, reporter):
         "--no-colors",
         "--retries", "10",
         "--fragment-retries", "10",
+        "--socket-timeout", "30",
         "--print", "after_move:filepath",
         "--print", "after_move:__HEIGHT__%(height)s",
         "--verbose",
@@ -272,12 +284,13 @@ def run_ytdlp(job, tmp_dir, reporter):
     if shutil.which("deno"):
         cmd += ["--js-runtimes", "deno"]
     # GitHub runner IPs are often flagged by YouTube. The workflow routes traffic through
-    # Cloudflare WARP and starts a PO token provider; force IPv4 and clients that work with both.
+    # Cloudflare WARP and installs the bgutil PO token provider. The default HD clients
+    # (tv_samsung + visionos) work over WARP IPv4; mweb is a reliable fallback.
     if is_youtube:
-        if "-4" not in args and "--force-ipv4" not in args:
+        if "-6" not in args and "--force-ipv6" not in args and "-4" not in args:
             cmd += ["-4"]
         if not any("youtube:" in str(a) for a in args):
-            cmd += ["--extractor-args", "youtube:player_client=web,mweb,tv,web_safari"]
+            cmd += ["--extractor-args", "youtube:player_client=default,mweb"]
     cookies = os.environ.get("COOKIES_FILE") or (job.get("cookies_file") or "")
     if cookies and os.path.exists(cookies):
         cmd += ["--cookies", cookies]
@@ -293,18 +306,18 @@ def run_ytdlp(job, tmp_dir, reporter):
     parts = 1 if (audio_only or "+" not in selector) else 2
 
     # If YouTube rate-limits/blocks the WARP egress IP, rotate WARP and retry with a fresh IP.
-    max_attempts = 4 if (is_youtube and warp_cli_path()) else 1
+    max_attempts = 8 if (is_youtube and warp_cli_path()) else 1
     best = None
     heights = []
     for attempt in range(1, max_attempts + 1):
         if attempt > 1:
             reporter.update(
                 "downloading",
-                5.0,
+                15.0,
                 "Rotating cloud IP for YouTube (attempt %d)" % attempt,
                 force=True,
             )
-            if not rotate_warp():
+            if not rotate_warp(fresh=attempt in (3, 5, 7)):
                 log("WARP rotation failed; continuing on current connection")
         log("running yt-dlp (attempt %d/%d): %s" % (
             attempt, max_attempts, " ".join(cmd[:-1] + ["<url>"])))
@@ -338,7 +351,7 @@ def run_ytdlp(job, tmp_dir, reporter):
                         part += 1
                         last_raw_pct = -1.0
                     last_raw_pct = max(last_raw_pct, pct)
-                    overall = ((part + pct / 100.0) / parts) * 68.0
+                    overall = 15.0 + ((part + pct / 100.0) / parts) * 55.0
                     reporter.update("downloading", overall, "Downloading on cloud (yt-dlp)")
                     continue
                 if line.startswith("[Merger]") or line.startswith("[ExtractAudio]") or line.startswith("[VideoConvertor]") or line.startswith("[Metadata]") or line.startswith("[EmbedThumbnail]"):

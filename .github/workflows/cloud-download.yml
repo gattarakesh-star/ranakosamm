@@ -77,26 +77,15 @@ jobs:
           yt-dlp --version
           deno --version | head -1
           rclone version | head -1
-          # PO token provider (helps YouTube accept the runner's requests; optional fallback).
-          if docker run -d --name bgutil-provider --init --network host \
-            brainicism/bgutil-ytdlp-pot-provider:latest; then
-            ok=""
-            for i in 1 2 3 4 5 6 7 8; do
-              sleep 2
-              if curl -fsS --max-time 5 http://127.0.0.1:4416/ping; then ok=1; break; fi
-            done
-            echo
-            if [ -n "$ok" ]; then
-              mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
-              curl -fsSL -o /tmp/bgutil.zip \
-                "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
-              unzip -oq /tmp/bgutil.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
-            else
-              echo "bgutil provider did not start; continuing without PO tokens"
-            fi
-          else
-            echo "bgutil provider container failed; continuing without PO tokens"
-          fi
+          # PO token provider via its Deno script mode (no Docker service needed).
+          mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
+          curl -fsSL -o /tmp/bgutil.zip \
+            "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
+          unzip -oq /tmp/bgutil.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
+          git clone --depth 1 --branch 2.0.2 \
+            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
+          (cd "$HOME/bgutil-ytdlp-pot-provider/server" && timeout -k 10 180 npm ci --silent --omit=dev)
+          ls "$HOME/bgutil-ytdlp-pot-provider/server/node_modules" | wc -l
 
       - name: Start Cloudflare WARP egress
         run: |
@@ -110,19 +99,21 @@ jobs:
             exit 0
           fi
           for i in 1 2 3; do
-            sudo warp-cli --accept-tos registration new && break || sleep 3
+            timeout 20 sudo warp-cli --accept-tos registration new && break || sleep 3
           done
           for i in 1 2 3; do
-            sudo warp-cli --accept-tos connect && break || sleep 3
+            timeout 20 sudo warp-cli --accept-tos connect && break || sleep 3
           done
-          for i in 1 2 3 4 5 6 7 8; do
+          for i in 1 2 3 4 5 6 7 8 9 10; do
             sleep 2
-            if curl -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -q '^warp=on'; then
+            if curl -4 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on' \
+              || curl -6 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
               echo "WARP connected"
               break
             fi
           done
-          curl -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|warp|loc)=' || true
+          echo "IPv4: $(curl -4 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' ' || true)"
+          echo "IPv6: $(curl -6 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' ' || true)"
 
       - name: Download and upload to Google Drive
         env:
