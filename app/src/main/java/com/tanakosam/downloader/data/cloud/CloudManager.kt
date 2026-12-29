@@ -7,6 +7,7 @@ import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.download.DownloadNaming
 import com.tanakosam.downloader.data.download.DownloadStatus
 import com.tanakosam.downloader.data.download.DownloadTask
+import com.tanakosam.downloader.data.download.service.DownloadService
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -106,6 +107,7 @@ object CloudManager {
         )
         _tasks.update { listOf(task) + it }
         persist()
+        DownloadService.start(ctx)
         scope.launch { startJob(ctx, task) }
         return task
     }
@@ -127,6 +129,7 @@ object CloudManager {
         )
         updateTask(taskId) { reset }
         persist()
+        DownloadService.start(ctx)
         scope.launch { startJob(ctx, reset) }
     }
 
@@ -254,7 +257,7 @@ object CloudManager {
                 // transient network error: keep polling quietly
                 Log.d(TAG, "poll error: ${e.message}")
             }
-            delay(5000)
+            delay(3000)
         }
     }
 
@@ -295,9 +298,14 @@ object CloudManager {
             }
             "downloading", "uploading" -> {
                 updateTask(taskId) {
+                    // Cloud progress is best-effort: a transient relay fallback to an earlier
+                    // status value must never pull the phone's bar backwards.
+                    val smooth = if (it.status == DownloadStatus.RUNNING ||
+                        it.status == DownloadStatus.QUEUED
+                    ) maxOf(it.progress, progress) else progress
                     it.copy(
                         status = DownloadStatus.RUNNING,
-                        progress = progress,
+                        progress = smooth,
                         cloudMessage = message,
                         cloudRoute = route.ifBlank { it.cloudRoute }
                     )

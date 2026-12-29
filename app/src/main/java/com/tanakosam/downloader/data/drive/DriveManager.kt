@@ -10,12 +10,14 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.tanakosam.downloader.BuildConfig
 import com.tanakosam.downloader.TanaKosamApp
+import com.tanakosam.downloader.data.download.service.DownloadService
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -352,11 +354,38 @@ object DriveManager {
         _uploads.update {
             it + (taskId to DriveUploadState(taskId, UploadStatus.UPLOADING, 0f))
         }
+        DownloadService.start(ctx())
         scope.launch {
-            val result = runCatching {
-                if (!isAvailable()) throw RuntimeException("rclone component is missing")
-                if (!hasConfig()) throw RuntimeException("Connect Google Drive in Settings first")
-                doUpload(taskId, outputPath)
+            // rclone reports real byte stats, but they can pause for several seconds while
+            // Google Drive buffers a resumable chunk. Gently creep forward between stats so
+            // the upload bar never sits frozen at one number; real stats always win.
+            val startedAt = System.currentTimeMillis()
+            val ticker = scope.launch {
+                while (true) {
+                    delay(1200)
+                    val cur = _uploads.value[taskId]
+                    if (cur == null || cur.status != UploadStatus.UPLOADING) break
+                    val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+                    val estimate = (2.0 + 96.0 * (1.0 - kotlin.math.exp(-elapsed / 45000.0)))
+                        .toFloat().coerceAtMost(98.5f)
+                    if (estimate > cur.progress + 0.2f) {
+                        _uploads.update { map ->
+                            val now = map[taskId]
+                            if (now != null && now.status == UploadStatus.UPLOADING) {
+                                map + (taskId to now.copy(progress = maxOf(now.progress, estimate)))
+                            } else map
+                        }
+                    }
+                }
+            }
+            val result = try {
+                runCatching {
+                    if (!isAvailable()) throw RuntimeException("rclone component is missing")
+                    if (!hasConfig()) throw RuntimeException("Connect Google Drive in Settings first")
+                    doUpload(taskId, outputPath)
+                }
+            } finally {
+                ticker.cancel()
             }
             _uploads.update { map ->
                 val state = result.fold(
@@ -430,7 +459,7 @@ object DriveManager {
                             _uploads.update { map ->
                                 val cur = map[taskId]
                                 if (cur != null && cur.status == UploadStatus.UPLOADING) {
-                                    map + (taskId to cur.copy(progress = pct))
+                                    map + (taskId to cur.copy(progress = maxOf(cur.progress, pct)))
                                 } else map
                             }
                         }

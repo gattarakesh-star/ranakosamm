@@ -35,17 +35,21 @@ with "REMOTE_PATH:".
 """
 import argparse
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
 
 PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+DEST_RE = re.compile(r"\[download\]\s+Destination:\s*(.+)$")
+FORMATS_RE = re.compile(r"Downloading\s+(\d+)\s+format\(s\)")
 QUALITY_RE = re.compile(r"^(\d{3,4})p$")
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -104,45 +108,76 @@ class Reporter:
         self.progress_url = (progress_url or "").strip()
         self.progress_key = progress_key or ""
         self.last_post = 0.0
+        self.last_attempt = 0.0
         self.last_phase = ""
         self.last_progress = -1.0
+        self.last_message = ""
         self.fail_count = 0
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        if self.progress_url:
+            threading.Thread(target=self._heartbeat, daemon=True).start()
+
+    def _heartbeat(self):
+        # The Cloudflare relay ignores live progress older than 90s and falls back to the
+        # generic GitHub run status ("Starting GitHub runner" at 15%). Keep refreshing the
+        # last known phase/progress during long quiet periods (merging, slow chunks) so the
+        # app bar never jumps back or freezes.
+        while not self.stop_event.wait(20.0):
+            phase = self.last_phase
+            progress = self.last_progress
+            if not phase or progress < 0 or phase in ("completed", "failed"):
+                continue
+            try:
+                self.update(phase, progress, self.last_message, force=True)
+            except Exception:
+                pass
 
     def update(self, phase, progress, message, force=False):
         progress = round(max(0.0, min(100.0, float(progress))), 1)
         message = str(message or "")[:300]
-        write_progress(self.progress_file, phase, progress, message)
-        if not self.progress_url or self.fail_count >= 3:
-            return
-        now = time.time()
         terminal = phase in ("completed", "failed")
-        phase_changed = phase != self.last_phase
-        if not force and not terminal and not phase_changed and now - self.last_post < 1.5:
-            return
-        payload = json.dumps({
-            "key": self.progress_key,
-            "phase": phase,
-            "progress": progress,
-            "message": message,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            self.progress_url,
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": UA,
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                resp.read()
-            self.fail_count = 0
-            self.last_post = now
+        with self.lock:
+            write_progress(self.progress_file, phase, progress, message)
+            old_phase = self.last_phase
             self.last_phase = phase
             self.last_progress = progress
-        except Exception:
-            self.fail_count += 1
+            self.last_message = message
+            if terminal:
+                self.stop_event.set()
+            if not self.progress_url:
+                return
+            now = time.time()
+            phase_changed = phase != old_phase
+            if not force and not terminal and not phase_changed and now - self.last_post < 1.2:
+                return
+            # Transient network errors must not permanently silence progress: after a few
+            # failures retry less often instead of giving up forever.
+            if not force and not terminal and self.fail_count >= 3 and now - self.last_attempt < 8.0:
+                return
+            self.last_attempt = now
+            payload = json.dumps({
+                "key": self.progress_key,
+                "phase": phase,
+                "progress": progress,
+                "message": message,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                self.progress_url,
+                data=payload,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": UA,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    resp.read()
+                self.fail_count = 0
+                self.last_post = now
+            except Exception:
+                self.fail_count += 1
 
 
 def sanitize_name(name, fallback="video"):
@@ -323,6 +358,7 @@ def run_ytdlp(job, tmp_dir, reporter):
             attempt, max_attempts, " ".join(cmd[:-1] + ["<url>"])))
         part = 0
         last_raw_pct = -1.0
+        last_dest = ""
         out_paths = []
         heights = []
         tail = []
@@ -341,6 +377,24 @@ def run_ytdlp(job, tmp_dir, reporter):
                     tail.append(stripped)
                     if len(tail) > 60:
                         tail.pop(0)
+                fm = FORMATS_RE.search(line)
+                if fm:
+                    # yt-dlp reports exactly how many streams it will fetch, which is more
+                    # accurate than guessing from the selector (fallback selectors contain
+                    # "+" even when a single combined stream is chosen).
+                    try:
+                        parts = max(1, min(4, int(fm.group(1))))
+                    except ValueError:
+                        pass
+                dm = DEST_RE.search(line)
+                if dm:
+                    dest = dm.group(1).strip()
+                    if dest and dest != last_dest:
+                        if last_dest and part + 1 < parts:
+                            part += 1
+                            last_raw_pct = -1.0
+                        last_dest = dest
+                    continue
                 m = PROGRESS_RE.search(line)
                 if m:
                     try:
@@ -350,7 +404,8 @@ def run_ytdlp(job, tmp_dir, reporter):
                     if last_raw_pct >= 20.0 and pct + 5.0 < last_raw_pct and part + 1 < parts:
                         part += 1
                         last_raw_pct = -1.0
-                    last_raw_pct = max(last_raw_pct, pct)
+                    if pct >= last_raw_pct:
+                        last_raw_pct = pct
                     overall = 15.0 + ((part + pct / 100.0) / parts) * 55.0
                     reporter.update("downloading", overall, "Downloading on cloud (yt-dlp)")
                     continue
@@ -429,7 +484,31 @@ def upload_to_drive(local_path, remote_dir, reporter):
         dest,
     ]
     log("uploading %s -> %s" % (name, dest))
-    reporter.update("uploading", 74.0, "Uploading to Google Drive")
+    reporter.update("uploading", 74.0, "Uploading to Google Drive", force=True)
+
+    # rclone's stats only arrive every second and some upload backends (Google Drive
+    # resumable chunks) buffer large pieces before accounting reports them. A gentle
+    # time-based estimate keeps the bar moving between real stats and never goes backwards;
+    # real rclone byte stats always take priority once they are higher.
+    state = {"progress": 74.0, "stop": threading.Event()}
+
+    def report(pct, message="Uploading to Google Drive", force=False):
+        pct = max(74.0, min(99.0, float(pct)))
+        if not force and pct <= state["progress"] + 0.05:
+            return
+        if pct > state["progress"]:
+            state["progress"] = pct
+        reporter.update("uploading", state["progress"], message, force=force)
+
+    def ticker():
+        started = time.time()
+        while not state["stop"].wait(1.2):
+            elapsed = max(0.0, time.time() - started)
+            estimate = 74.0 + 24.5 * (1.0 - math.exp(-elapsed / 70.0))
+            report(estimate)
+
+    thread = threading.Thread(target=ticker, daemon=True)
+    thread.start()
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -455,15 +534,15 @@ def upload_to_drive(local_path, remote_dir, reporter):
             msg = str(entry.get("msg") or "")
             stats = entry.get("stats")
             if isinstance(stats, dict):
-                total = int(stats.get("totalBytes") or stats.get("bytes") or 0)
+                total = int(stats.get("totalBytes") or 0)
                 done = int(stats.get("bytes") or 0)
-                if total > 0:
+                if total > 0 and done > 0:
                     pct = max(0.0, min(100.0, done * 100.0 / total))
-                    reporter.update("uploading", 74.0 + pct * 0.26, "Uploading to Google Drive")
+                    report(74.0 + pct * 0.25)
             if entry.get("level") == "error" and msg:
                 last_error = msg
-            elif entry.get("level") == "notice" and msg.startswith("Transferred:"):
-                reporter.update("uploading", 99.0, "Finishing upload to Google Drive")
+            elif entry.get("level") == "notice" and msg.strip().startswith("Transferred:"):
+                report(99.0, "Finishing upload to Google Drive")
         rc = proc.wait()
     except BaseException:
         try:
@@ -471,9 +550,13 @@ def upload_to_drive(local_path, remote_dir, reporter):
         except Exception:
             pass
         raise
+    finally:
+        state["stop"].set()
+        thread.join(timeout=2)
     if rc != 0:
         detail = last_error or " | ".join(tail[-3:])
         raise RuntimeError("rclone upload failed (exit %s): %s" % (rc, detail[:300]))
+    reporter.update("uploading", 99.0, "Finishing upload to Google Drive", force=True)
     return dest
 
 

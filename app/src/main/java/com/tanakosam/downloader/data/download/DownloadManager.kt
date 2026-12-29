@@ -2,7 +2,6 @@ package com.tanakosam.downloader.data.download
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -175,12 +174,7 @@ object DownloadManager {
 
     /** Keeps the app process alive while downloads run in the background. */
     private fun ensureForegroundService(context: Context) {
-        try {
-            val appContext = context.applicationContext
-            appContext.startForegroundService(Intent(appContext, DownloadService::class.java))
-        } catch (e: Exception) {
-            Log.w(TAG, "Could not start foreground service", e)
-        }
+        DownloadService.start(context)
     }
 
     /**
@@ -376,9 +370,17 @@ object DownloadManager {
             // Print the real downloaded height after merging so the final video file can be
             // named "<title> <height>p.<ext>" even for labels like "Best quality".
             request.addOption("--print", "after_move:__HEIGHT__%(height)s")
+            // Print the destination file before each stream starts downloading. This marks
+            // the exact moment a video+audio download moves from part 1 to part 2 so the
+            // combined progress bar advances smoothly instead of guessing from percent drops.
+            request.addOption("--print", "before_dl:FILE:%(filepath)s")
             // "--print" implies quiet mode, which hides all download progress lines unless
             // "--progress" is also passed. Without it the UI stays at 0% until completion.
             request.addOption("--progress")
+            // Emit each progress line on its own newline (instead of carriage-return rewrites)
+            // and without ANSI color codes so every update is parsed live.
+            request.addOption("--newline")
+            request.addOption("--no-colors")
             val preferAria2c = TanaKosamApp.instance.settings.downloadEngine == "aria2c" &&
                 engine.isAria2cAvailable()
             val aria2cPath = if (preferAria2c) engine.aria2cDownloaderPath() else null
@@ -682,41 +684,46 @@ object DownloadManager {
         val newFile = parseProgressFile(p.line)
         val postProcess = isPostProcessLine(p.line)
 
+        var effectiveRaw = rawPct
         if (postProcess) {
             // yt-dlp is merging video + audio, converting audio, or embedding metadata.
             tracker.processing = true
             if (tracker.phase < parts - 1) tracker.phase = parts - 1
         } else if (!tracker.processing) {
             if (newFile != null) {
-                if (tracker.currentFile != null && tracker.currentFile != newFile &&
+                if (newFile == "NA") {
+                    // --print before_dl emits no filepath for some streams; ignore.
+                } else if (tracker.currentFile != null && tracker.currentFile != newFile &&
                     tracker.phase < parts - 1
                 ) {
                     tracker.phase += 1
                     tracker.lastPercent = -1f
                 }
-                tracker.currentFile = newFile
+                if (newFile != "NA") tracker.currentFile = newFile
             }
             if (hasProgress) {
-                if (tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent &&
-                    tracker.phase < parts - 1
-                ) {
+                val dropped = tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent
+                if (dropped && tracker.phase < parts - 1) {
                     // Next part started (or redirect/retry restarted lower): advance phase.
                     tracker.phase += 1
                     tracker.lastPercent = -1f
+                } else if (tracker.lastPercent >= 0f) {
+                    // Never let tiny progress-line glitches pull the bar backwards.
+                    effectiveRaw = maxOf(rawPct, tracker.lastPercent)
                 }
-                tracker.lastPercent = rawPct
+                tracker.lastPercent = effectiveRaw
             }
         }
 
         val currentProgress = task?.progress ?: 0f
         val overall = when {
-            tracker.processing -> 99.9f
+            tracker.processing -> maxOf(currentProgress, 99.9f)
             parts > 1 && hasProgress ->
-                ((tracker.phase + rawPct / 100f) / parts * 100f).coerceIn(0f, 99.9f)
-            hasProgress -> rawPct.coerceIn(0f, 100f)
+                ((tracker.phase + effectiveRaw / 100f) / parts * 100f).coerceIn(0f, 99.9f)
+            hasProgress -> effectiveRaw.coerceIn(0f, 100f)
             else -> currentProgress
         }
-        val effectivePct = if (hasProgress) rawPct else 0f
+        val effectivePct = if (hasProgress) effectiveRaw else 0f
         val label = if (task != null) stageLabel(task, tracker, p.line, effectivePct) else ""
         update(taskId) {
             it.copy(
@@ -971,6 +978,9 @@ object DownloadManager {
                 setRequestProperty("User-Agent", DIRECT_UA)
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Accept-Encoding", "identity")
+                if (task.url.startsWith("http://", true) || task.url.startsWith("https://", true)) {
+                    setRequestProperty("Referer", task.url)
+                }
                 if (existing > 0L) setRequestProperty("Range", "bytes=$existing-")
             }
             val code = c.responseCode

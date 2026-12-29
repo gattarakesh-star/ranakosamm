@@ -193,6 +193,15 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                     return@runCatching meta
                 }
             }
+            // Fast non-YouTube paths: Instagram/Dailymotion/Twitter JSON APIs and plain HTML
+            // pages exposing a direct MP4 are analyzed with one quick request instead of
+            // starting yt-dlp's Python runtime (~3s). Any miss falls through to yt-dlp.
+            val fastOther = runCatching { FastLinkAnalyzer.analyze(cleanUrl) }
+                .onFailure { Log.w(TAG, "Fast link analysis failed: ${it.message}") }
+                .getOrNull()
+            if (fastOther != null && fastOther.formats.isNotEmpty()) {
+                return@runCatching fastOther
+            }
             if (!initialized) ensureCoreInitialized()
             val isInstagram = InstagramImageExtractor.isInstagramUrl(cleanUrl)
             val primary = runCatching { analyzeWithYtDlp(cleanUrl) }

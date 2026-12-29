@@ -18,6 +18,21 @@ data class InstagramImagePost(
     val images: List<String>
 )
 
+data class InstagramVideo(
+    val url: String,
+    val width: Int,
+    val height: Int
+)
+
+/** All downloadable media of an Instagram post: photos and/or videos (mixed carousels too). */
+data class InstagramMediaPost(
+    val shortcode: String,
+    val title: String,
+    val uploader: String?,
+    val images: List<String>,
+    val videos: List<InstagramVideo>
+)
+
 /**
  * Extracts photos from Instagram image posts (single photo or photo carousel) that yt-dlp
  * refuses with "There is no video in this post".
@@ -65,6 +80,24 @@ object InstagramImageExtractor {
 
     /** Returns the photo(s) of an Instagram post, or null when the post has no photos. */
     suspend fun fetch(url: String): InstagramImagePost? = withContext(Dispatchers.IO) {
+        fetchMediaSync(url, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)?.takeIf { it.images.isNotEmpty() }?.let {
+            InstagramImagePost(it.shortcode, it.title, it.uploader, it.images)
+        }
+    }
+
+    /**
+     * Fast Instagram extractor for single photos, videos, reels and mixed carousels.
+     * Returns null when the page JSON cannot be parsed so callers can fall back to yt-dlp.
+     */
+    suspend fun fetchMedia(
+        url: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
+    ): InstagramMediaPost? = withContext(Dispatchers.IO) {
+        fetchMediaSync(url, connectTimeoutMs, readTimeoutMs)
+    }
+
+    private fun fetchMediaSync(url: String, connectTimeoutMs: Int, readTimeoutMs: Int): InstagramMediaPost? {
         var shortcode = extractShortcode(url)
         val pageUrl = if (shortcode != null) {
             "https://www.instagram.com/p/$shortcode/"
@@ -73,48 +106,90 @@ object InstagramImageExtractor {
         }
 
         // 1. Page HTML with browser-like headers: includes the full post JSON (all carousel slides).
-        val page = runCatching { fetchPage(pageUrl, DESKTOP_UA) }.getOrNull()
+        val page = runCatching { fetchPage(pageUrl, DESKTOP_UA, connectTimeoutMs, readTimeoutMs) }.getOrNull()
         if (page != null) {
             if (shortcode == null) shortcode = extractShortcode(page.finalUrl) ?: extractShortcode(page.html)
             val code = shortcode
             if (code != null) {
-                val parsed = runCatching { parseHtml(page.html, code) }.getOrNull()
-                if (parsed != null) return@withContext parsed
+                val parsed = runCatching { parseHtmlMedia(page.html, code) }.getOrNull()
+                if (parsed != null) return parsed
+                // Looking at the raw markup for a direct video URL is a cheap last resort for
+                // video posts whose structured payload shape changed.
+                parseRawVideoUrls(page.html, code)?.let { return it }
             }
         }
 
+        val code = shortcode ?: return null
+
         // 2. Public oEmbed endpoint (no login needed, single image URL).
-        val code = shortcode ?: return@withContext null
-        val oembed = runCatching { fetchOEmbed(code) }.getOrNull()
-        if (oembed != null) return@withContext oembed
-
-        // 3. Last resort: browser page parsed only for og:image (may omit carousel slides).
-        if (page != null) {
-            runCatching { parseOpenGraph(page.html, code) }.getOrNull()?.let { return@withContext it }
+        val oembed = runCatching { fetchOEmbed(code, connectTimeoutMs, readTimeoutMs) }.getOrNull()
+        if (oembed != null) {
+            return InstagramMediaPost(
+                shortcode = code,
+                title = oembed.title,
+                uploader = oembed.uploader,
+                images = oembed.images,
+                videos = emptyList()
+            )
         }
-        null
-    }
 
-    // ---- HTML parsing -------------------------------------------------------
-
-    private fun parseHtml(html: String, shortcode: String): InstagramImagePost? {
-        // Prefer structured JSON. If structured media data exists, trust it even when the
-        // post is video-only (we must not mistake a video cover for a photo post).
-        val structured = findStructuredMedia(html)
-        if (structured != null) {
-            return parseStructured(structured, shortcode)
+        // 3. Last resort: browser page parsed only for og:image / og:video.
+        if (page != null) {
+            runCatching { parseOpenGraphMedia(page.html, code) }.getOrNull()?.let { return it }
         }
         return null
     }
 
-    private fun parseOpenGraph(html: String, shortcode: String): InstagramImagePost? {
+    // ---- HTML parsing -------------------------------------------------------
+
+    private fun parseHtmlMedia(html: String, shortcode: String): InstagramMediaPost? {
+        // Prefer structured JSON. If structured media data exists, trust it even when the
+        // post is video-only (we must not mistake a video cover for a photo post).
+        val structured = findStructuredMedia(html)
+        if (structured != null) {
+            return parseStructuredMedia(structured, shortcode)
+        }
+        return null
+    }
+
+    private fun parseOpenGraphMedia(html: String, shortcode: String): InstagramMediaPost? {
         val image = metaContent(html, "og:image") ?: metaContent(html, "twitter:image")
-            ?: return null
-        if (!image.startsWith("http")) return null
+        val videoUrl = listOf(
+            "og:video",
+            "og:video:url",
+            "og:video:secure_url",
+            "twitter:player:stream"
+        ).firstNotNullOfOrNull { key ->
+            metaContent(html, key)?.takeIf { it.startsWith("http") }
+        }
+        if (image?.startsWith("http") != true && videoUrl == null) return null
         val rawTitle = metaContent(html, "og:title") ?: metaContent(html, "twitter:title")
             ?: TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()
-        val title = buildTitle(rawTitle.orEmpty(), null, shortcode)
-        return InstagramImagePost(shortcode, title, null, listOf(image))
+        val title = buildTitle(rawTitle.orEmpty(), null, shortcode, image == null && videoUrl != null)
+        return InstagramMediaPost(
+            shortcode = shortcode,
+            title = title,
+            uploader = null,
+            images = listOfNotNull(image?.takeIf { it.startsWith("http") }),
+            videos = listOfNotNull(videoUrl?.let { InstagramVideo(it, 0, 0) })
+        )
+    }
+
+    private fun parseRawVideoUrls(html: String, shortcode: String): InstagramMediaPost? {
+        val decoded = html.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+        val regex = Regex("""https://[^"'<>\\\s]+\.mp4(?:\?[^"'<>\\\s]*)?""")
+        val urls = regex.findAll(decoded).map { it.value }.distinct().take(4).toList()
+        if (urls.isEmpty()) return null
+        val image = metaContent(html, "og:image") ?: metaContent(html, "twitter:image")
+        val rawTitle = metaContent(html, "og:title") ?: metaContent(html, "twitter:title")
+        val title = buildTitle(rawTitle.orEmpty(), null, shortcode, true)
+        return InstagramMediaPost(
+            shortcode = shortcode,
+            title = title,
+            uploader = null,
+            images = listOfNotNull(image?.takeIf { it.startsWith("http") }),
+            videos = urls.map { InstagramVideo(it, 0, 0) }
+        )
     }
 
     private fun findStructuredMedia(html: String): JSONObject? {
@@ -164,15 +239,15 @@ object InstagramImageExtractor {
         return null
     }
 
-    private fun parseStructured(json: JSONObject, shortcode: String): InstagramImagePost? {
+    private fun parseStructuredMedia(json: JSONObject, shortcode: String): InstagramMediaPost? {
         // Modern Polaris product info vs legacy GraphQL shortcode_media.
         val isLegacy = !json.has("image_versions2") && !json.has("carousel_media") &&
             !json.has("video_versions") &&
             (json.has("display_url") || json.has("edge_sidecar_to_children") || json.has("is_video"))
-        return if (isLegacy) parseLegacy(json, shortcode) else parseModern(json, shortcode)
+        return if (isLegacy) parseLegacyMedia(json, shortcode) else parseModernMedia(json, shortcode)
     }
 
-    private fun parseModern(product: JSONObject, shortcode: String): InstagramImagePost? {
+    private fun parseModernMedia(product: JSONObject, shortcode: String): InstagramMediaPost? {
         val carousel = product.optJSONArray("carousel_media")
         val items: List<JSONObject> = if (carousel != null && carousel.length() > 0) {
             (0 until carousel.length()).mapNotNull { carousel.optJSONObject(it) }
@@ -181,18 +256,33 @@ object InstagramImageExtractor {
         }
 
         val images = ArrayList<String>()
+        val videos = ArrayList<InstagramVideo>()
         for (item in items) {
-            if (isVideoItem(item)) continue
-            pickModernImage(item)?.let { images += it }
+            if (isVideoItem(item)) {
+                pickModernVideo(item)?.let { videos += it }
+            } else {
+                pickModernImage(item)?.let { images += it }
+            }
         }
-        if (images.isEmpty()) return null
+        if (images.isEmpty() && videos.isEmpty()) return null
 
         val user = product.optJSONObject("user")
         val username = user?.optString("username")?.takeIf { it.isNotBlank() }
         val fullName = user?.optString("full_name")?.takeIf { it.isNotBlank() }
         val caption = product.optJSONObject("caption")?.optString("text").orEmpty().trim()
-        val title = buildTitle(caption, username, shortcode)
-        return InstagramImagePost(shortcode, title, username ?: fullName, images.distinct())
+        val title = buildTitle(caption, username, shortcode, images.isEmpty() && videos.isNotEmpty())
+        return InstagramMediaPost(
+            shortcode = shortcode,
+            title = title,
+            uploader = username ?: fullName,
+            images = images.distinct(),
+            videos = dedupeVideos(videos)
+        )
+    }
+
+    private fun dedupeVideos(videos: List<InstagramVideo>): List<InstagramVideo> {
+        val seen = HashSet<String>()
+        return videos.filter { seen.add(it.url) }
     }
 
     private fun isVideoItem(item: JSONObject): Boolean {
@@ -200,8 +290,35 @@ object InstagramImageExtractor {
         if (videoVersions != null && videoVersions.length() > 0) return true
         if (item.optInt("media_type", 0) == 2) return true
         if (item.optBoolean("is_video", false)) return true
+        if (item.optString("video_url").startsWith("http")) return true
         val typename = item.optString("__typename")
         return typename.contains("Video", ignoreCase = true)
+    }
+
+    private fun pickModernVideo(item: JSONObject): InstagramVideo? {
+        val versions = item.optJSONArray("video_versions")
+        var best: InstagramVideo? = null
+        var bestArea = -1L
+        if (versions != null) {
+            for (i in 0 until versions.length()) {
+                val v = versions.optJSONObject(i) ?: continue
+                val url = v.optString("url")
+                if (!url.startsWith("http")) continue
+                val w = v.optInt("width", 0)
+                val h = v.optInt("height", 0)
+                val area = if (w > 0 && h > 0) w.toLong() * h.toLong() else 1L
+                if (area > bestArea) {
+                    bestArea = area
+                    best = InstagramVideo(url, w, h)
+                }
+            }
+        }
+        if (best != null) return best
+        val direct = item.optString("video_url")
+        if (direct.startsWith("http")) {
+            return InstagramVideo(direct, item.optInt("width", 0), item.optInt("height", 0))
+        }
+        return null
     }
 
     private fun pickModernImage(item: JSONObject): String? {
@@ -229,19 +346,25 @@ object InstagramImageExtractor {
         return null
     }
 
-    private fun parseLegacy(media: JSONObject, shortcode: String): InstagramImagePost? {
+    private fun parseLegacyMedia(media: JSONObject, shortcode: String): InstagramMediaPost? {
         val images = ArrayList<String>()
+        val videos = ArrayList<InstagramVideo>()
         val children = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
         if (children != null && children.length() > 0) {
             for (i in 0 until children.length()) {
                 val node = children.optJSONObject(i)?.optJSONObject("node") ?: continue
-                if (node.optBoolean("is_video", false)) continue
-                pickLegacyImage(node)?.let { images += it }
+                if (node.optBoolean("is_video", false) || node.optString("video_url").startsWith("http")) {
+                    pickLegacyVideo(node)?.let { videos += it }
+                } else {
+                    pickLegacyImage(node)?.let { images += it }
+                }
             }
-        } else if (!media.optBoolean("is_video", false)) {
+        } else if (media.optBoolean("is_video", false) || media.optString("video_url").startsWith("http")) {
+            pickLegacyVideo(media)?.let { videos += it }
+        } else {
             pickLegacyImage(media)?.let { images += it }
         }
-        if (images.isEmpty()) return null
+        if (images.isEmpty() && videos.isEmpty()) return null
 
         val username = media.optJSONObject("owner")?.optString("username")?.takeIf { it.isNotBlank() }
         val caption = media.optJSONObject("edge_media_to_caption")
@@ -251,8 +374,23 @@ object InstagramImageExtractor {
             ?.optString("text")
             .orEmpty()
             .trim()
-        val title = buildTitle(caption, username, shortcode)
-        return InstagramImagePost(shortcode, title, username, images.distinct())
+        val title = buildTitle(caption, username, shortcode, images.isEmpty() && videos.isNotEmpty())
+        return InstagramMediaPost(
+            shortcode = shortcode,
+            title = title,
+            uploader = username,
+            images = images.distinct(),
+            videos = dedupeVideos(videos)
+        )
+    }
+
+    private fun pickLegacyVideo(node: JSONObject): InstagramVideo? {
+        val url = node.optString("video_url")
+        if (!url.startsWith("http")) return null
+        val dims = node.optJSONObject("dimensions")
+        val w = dims?.optInt("width", 0) ?: node.optInt("width", 0)
+        val h = dims?.optInt("height", 0) ?: node.optInt("height", 0)
+        return InstagramVideo(url, w, h)
     }
 
     private fun pickLegacyImage(node: JSONObject): String? {
@@ -279,22 +417,28 @@ object InstagramImageExtractor {
         return null
     }
 
-    private fun buildTitle(caption: String, username: String?, shortcode: String): String {
+    private fun buildTitle(
+        caption: String,
+        username: String?,
+        shortcode: String,
+        videoOnly: Boolean = false
+    ): String {
         val firstLine = caption.lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }
         if (firstLine != null) {
             return if (firstLine.length > 90) firstLine.take(90).trimEnd() + "…" else firstLine
         }
-        if (!username.isNullOrBlank()) return "Photo by @$username"
+        val kind = if (videoOnly) "Video" else "Photo"
+        if (!username.isNullOrBlank()) return "$kind by @$username"
         return "Instagram post $shortcode"
     }
 
     // ---- oEmbed fallback ----------------------------------------------------
 
-    private fun fetchOEmbed(shortcode: String): InstagramImagePost? {
+    private fun fetchOEmbed(shortcode: String, connectTimeoutMs: Int, readTimeoutMs: Int): InstagramImagePost? {
         val pageUrl = "https://www.instagram.com/p/$shortcode/"
         val endpoint = "https://www.instagram.com/api/v1/oembed/?url=" +
             URLEncoder.encode(pageUrl, "UTF-8")
-        val text = httpGet(endpoint) ?: return null
+        val text = httpGet(endpoint, connectTimeoutMs, readTimeoutMs) ?: return null
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return null
         val thumb = obj.optString("thumbnail_url")
         if (!thumb.startsWith("http")) return null
@@ -307,14 +451,19 @@ object InstagramImageExtractor {
 
     private data class Page(val html: String, val finalUrl: String)
 
-    private fun fetchPage(urlStr: String, userAgent: String): Page? {
+    private fun fetchPage(
+        urlStr: String,
+        userAgent: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int
+    ): Page? {
         var current = urlStr
         var redirects = 0
         while (redirects <= 5) {
             val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", userAgent)
                 setRequestProperty(
@@ -365,11 +514,11 @@ object InstagramImageExtractor {
         return null
     }
 
-    private fun httpGet(urlStr: String): String? {
+    private fun httpGet(urlStr: String, connectTimeoutMs: Int, readTimeoutMs: Int): String? {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", DESKTOP_UA)
             setRequestProperty("Accept", "application/json, text/plain, */*")
