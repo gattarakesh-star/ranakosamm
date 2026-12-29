@@ -161,6 +161,20 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 if (!initialized) ensureCoreInitialized()
                 return@runCatching analyzePlaylist(cleanUrl)
             }
+            // Direct file links (Telegram/TeleDrive `?dl=1`, CDN links, etc.): probe with a
+            // tiny ranged request first. yt-dlp's generic extractor is slow to start (~3s) and
+            // fails post-processing on plain images/videos with no extension. These links are
+            // analyzed and downloaded natively with exact byte-based progress instead.
+            if (DirectLinkSupport.shouldProbe(cleanUrl)) {
+                val direct = runCatching { DirectLinkSupport.probe(cleanUrl) }.getOrNull()
+                if (direct != null) {
+                    Log.i(
+                        TAG,
+                        "Direct ${direct.kind} link ${direct.contentType} ${direct.contentLength}B (${direct.fileName})"
+                    )
+                    return@runCatching directLinkMeta(cleanUrl, direct)
+                }
+            }
             // Instant YouTube analysis: a single InnerTube player request (~0.3-0.6s) gives
             // metadata and direct formats without starting yt-dlp's Python runtime (~3.4s).
             // Signed-in (cookie) users and any failure fall through to the yt-dlp path below.
@@ -600,6 +614,83 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private fun hostOf(url: String): String? = runCatching {
         URL(url).host?.removePrefix("www.")?.takeIf { it.isNotBlank() }
     }.getOrNull()
+
+    /** Builds a single-option [VideoMeta] for a link that points straight at a media file. */
+    private fun directLinkMeta(url: String, info: DirectLinkInfo): VideoMeta {
+        val size = info.contentLength.takeIf { it > 0 }
+        val extUpper = info.ext.uppercase(Locale.US)
+        val isImage = info.kind == DirectLinkInfo.Kind.IMAGE
+        val isAudio = info.kind == DirectLinkInfo.Kind.AUDIO
+        val format = when (info.kind) {
+            DirectLinkInfo.Kind.IMAGE -> FormatOption(
+                formatId = "image:$url",
+                label = "Photo • $extUpper",
+                ext = info.ext,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = size,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = false,
+                isImage = true
+            )
+            DirectLinkInfo.Kind.VIDEO -> FormatOption(
+                formatId = "direct:$url",
+                label = "Original quality • $extUpper • Video + Audio",
+                ext = info.ext,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = size,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = false
+            )
+            DirectLinkInfo.Kind.AUDIO -> FormatOption(
+                formatId = "direct:$url",
+                label = "Original quality • $extUpper • Audio",
+                ext = info.ext,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = size,
+                isAudioOnly = true,
+                isVideoOnly = false,
+                sizeIsEstimate = false
+            )
+        }
+        return VideoMeta(
+            url = url,
+            id = info.title,
+            title = info.title,
+            thumbnail = if (isImage) url else null,
+            uploader = hostOf(url),
+            durationSeconds = null,
+            formats = listOf(format)
+        )
+    }
+
+    override fun aria2cDownloaderPath(): String? {
+        val bin = File(appContext.applicationInfo.nativeLibraryDir, "libaria2c.so")
+        return bin.absolutePath.takeIf { bin.exists() }
+    }
+
+    override fun aria2cDownloaderArgs(): String? {
+        // youtubedl-android only appends its aria2c args when --downloader is exactly
+        // "libaria2c.so". We pass the absolute path (so it leaves our args alone and does not
+        // overwrite them), which means we must supply the CA certificate ourselves: bundled
+        // aria2c/gnutls has no system trust store on Android and HTTPS fails without it.
+        val cert = File(
+            File(appContext.noBackupFilesDir, "youtubedl-android/packages/python"),
+            "usr/etc/tls/cert.pem"
+        )
+        val args = StringBuilder("aria2c:--summary-interval=1 --show-console-readout=false")
+        if (cert.exists()) {
+            args.append(" --ca-certificate=").append(cert.absolutePath)
+        }
+        return args.toString()
+    }
 
     override suspend fun download(
         request: YoutubeDLRequest,

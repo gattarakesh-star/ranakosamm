@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.BuildConfig
 import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
+import com.tanakosam.downloader.ui.common.formatBytes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,6 +47,9 @@ fun AppUpdateDialog(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var busy by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(-1) }
+    var downloadedBytes by remember { mutableStateOf(0L) }
+    var totalBytes by remember { mutableStateOf(info.apkSizeBytes ?: -1L) }
+    var downloading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -58,16 +62,27 @@ fun AppUpdateDialog(
             return
         }
         busy = true
+        downloading = true
         progress = 0
+        downloadedBytes = 0L
+        totalBytes = info.apkSizeBytes ?: -1L
         status = "Downloading update…"
         scope.launch {
             val download = withContext(Dispatchers.IO) {
-                manager.downloadApk(info.apkUrl, info.versionName) { p ->
-                    mainHandler.post { progress = p }
+                manager.downloadApk(info.apkUrl, info.versionName, info.apkSizeBytes) { done, total ->
+                    mainHandler.post {
+                        downloadedBytes = done
+                        if (total > 0L) totalBytes = total
+                        progress = if (total > 0L) {
+                            ((done * 100L) / total).toInt().coerceIn(0, 100)
+                        } else -1
+                    }
                 }
             }
             download.fold(
                 onSuccess = { file ->
+                    downloading = false
+                    progress = 100
                     status = "Verifying update…"
                     val install = withContext(Dispatchers.IO) {
                         manager.verifyApk(file).mapCatching { manager.installApk(file).getOrThrow() }
@@ -126,6 +141,27 @@ fun AppUpdateDialog(
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (downloading) {
+                        val total = totalBytes
+                        val progressText = when {
+                            progress in 0..100 && total > 0L ->
+                                "$progress%  •  ${formatBytes(downloadedBytes)} / ${formatBytes(total)}"
+                            total > 0L ->
+                                "${formatBytes(downloadedBytes)} / ${formatBytes(total)}"
+                            downloadedBytes > 0L ->
+                                "${formatBytes(downloadedBytes)} downloaded"
+                            else -> ""
+                        }
+                        if (progressText.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                progressText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(6.dp))
                     if (progress in 0..99) {
                         LinearProgressIndicator(

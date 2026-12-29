@@ -23,6 +23,10 @@ interface YtDlpEngine {
     fun cancel(processId: String): Boolean
     fun isInitialized(): Boolean
     fun isAria2cAvailable(): Boolean = false
+    /** Absolute path of the bundled aria2c binary, or null to fall back to the built-in downloader. */
+    fun aria2cDownloaderPath(): String? = null
+    /** Full `--downloader-args` value (including the `aria2c:` prefix) for the bundled aria2c. */
+    fun aria2cDownloaderArgs(): String? = null
     fun version(): String?
     fun setCookies(content: String): Result<Unit>
     fun hasCookies(): Boolean

@@ -104,8 +104,16 @@ class AppUpdateManager(private val context: Context) {
         )
     }
 
-    /** Downloads the release APK to cacheDir/app-updates with 0..100 progress callbacks. */
-    fun downloadApk(url: String, versionName: String, onProgress: (Int) -> Unit): Result<File> = runCatching {
+    /**
+     * Downloads the release APK to cacheDir/app-updates, reporting (downloadedBytes, totalBytes)
+     * so the dialog can show both percentage and MB progress. totalBytes is -1 if unknown.
+     */
+    fun downloadApk(
+        url: String,
+        versionName: String,
+        expectedSizeBytes: Long? = null,
+        onProgress: (downloaded: Long, total: Long) -> Unit
+    ): Result<File> = runCatching {
         updatesDir.mkdirs()
         updatesDir.listFiles()?.forEach { if (it.isFile) it.delete() }
         val safeVersion = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -143,25 +151,33 @@ class AppUpdateManager(private val context: Context) {
         }
         val c = conn ?: throw RuntimeException("Download failed")
         try {
-            val total = c.contentLengthLong
+            val headerTotal = c.contentLengthLong
+            val total = when {
+                headerTotal > 0L -> headerTotal
+                expectedSizeBytes != null && expectedSizeBytes > 0L -> expectedSizeBytes
+                else -> -1L
+            }
+            onProgress(0L, total)
             c.inputStream.use { input ->
                 FileOutputStream(tmp).use { out ->
                     val buf = ByteArray(64 * 1024)
                     var done = 0L
+                    var lastEmit = 0L
                     var lastPct = -1
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         done += n
-                        if (total > 0L) {
-                            val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
-                            if (pct != lastPct) {
-                                lastPct = pct
-                                onProgress(pct)
-                            }
+                        val now = System.currentTimeMillis()
+                        val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else -1
+                        if (pct != lastPct || now - lastEmit >= 120L) {
+                            lastPct = pct
+                            lastEmit = now
+                            onProgress(done, total)
                         }
                     }
+                    onProgress(done, if (total > 0L) total else done)
                 }
             }
         } finally {
@@ -176,7 +192,6 @@ class AppUpdateManager(private val context: Context) {
             tmp.copyTo(dest, overwrite = true)
             tmp.delete()
         }
-        onProgress(100)
         dest
     }
 

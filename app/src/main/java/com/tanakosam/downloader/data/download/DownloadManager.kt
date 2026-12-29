@@ -14,9 +14,12 @@ import com.tanakosam.downloader.data.db.AppDatabase
 import com.tanakosam.downloader.data.db.DownloadEntity
 import com.tanakosam.downloader.data.download.service.DownloadService
 import com.tanakosam.downloader.data.drive.DriveManager
+import com.tanakosam.downloader.data.engine.DirectLinkSupport
 import com.tanakosam.downloader.data.engine.DownloadProgress
+import com.tanakosam.downloader.data.engine.InstagramImageExtractor
 import com.tanakosam.downloader.domain.model.PlaylistEntry
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
 import kotlinx.coroutines.CoroutineScope
@@ -41,9 +44,13 @@ import java.util.UUID
 
 object DownloadManager {
     private const val TAG = "DownloadManager"
+    private const val DIRECT_UA =
+        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/120.0 Mobile Safari/537.36"
     const val THUMBNAIL_FORMAT_ID = "thumbnail"
     private const val IMAGE_FORMAT_PREFIX = "image:"
     private const val IMAGES_FORMAT_PREFIX = "images:"
+    private const val DIRECT_FORMAT_PREFIX = "direct:"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     /** Tasks that should be uploaded to Google Drive automatically once the download completes. */
     private val autoDriveUploadIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -235,6 +242,10 @@ object DownloadManager {
                 runImageDownload(context, taskId, current)
                 return@withPermit
             }
+            if (current.formatId?.startsWith(DIRECT_FORMAT_PREFIX) == true) {
+                runDirectDownload(context, taskId, current)
+                return@withPermit
+            }
 
             val engine = TanaKosamApp.instance.engine
             val safeTitle = sanitizeFileName(current.title).ifBlank { "video_${System.currentTimeMillis()}" }
@@ -256,18 +267,19 @@ object DownloadManager {
             request.addOption("--progress")
             val preferAria2c = TanaKosamApp.instance.settings.downloadEngine == "aria2c" &&
                 engine.isAria2cAvailable()
-            if (preferAria2c) {
-                // youtubedl-android's bundled aria2c (16 connections); yt-dlp falls back to the
-                // built-in downloader automatically for HLS/DASH streams aria2c cannot handle.
-                request.addOption("--downloader", "libaria2c.so")
+            val aria2cPath = if (preferAria2c) engine.aria2cDownloaderPath() else null
+            if (!aria2cPath.isNullOrBlank()) {
+                // Use the absolute path of the bundled aria2c. youtubedl-android only injects
+                // its own args for the literal "libaria2c.so", and its repeated
+                // --external-downloader-args overwrote our summary-interval arg (and vice
+                // versa, dropping the CA certificate). Passing the path plus our combined args
+                // avoids that conflict.
+                request.addOption("--downloader", aria2cPath)
                 // aria2c's default console readout is block-buffered when stdout is a pipe, so
                 // all progress lines only arrive when the file finishes (bar stuck at 0% until
                 // the end). A 1-second progress summary is flushed every second instead, giving
                 // live percent/speed/ETA updates.
-                request.addOption(
-                    "--downloader-args",
-                    "aria2c:--summary-interval=1 --show-console-readout=false"
-                )
+                engine.aria2cDownloaderArgs()?.let { request.addOption("--downloader-args", it) }
             } else {
                 request.addOption("--concurrent-fragments", "8")
             }
@@ -539,7 +551,9 @@ object DownloadManager {
                         taskId = taskId,
                         nameBase = nameBase,
                         urlStr = url,
-                        referer = "https://www.instagram.com/",
+                        referer = if (InstagramImageExtractor.isInstagramUrl(url)) {
+                            "https://www.instagram.com/"
+                        } else null,
                         progressBase = progressBase,
                         progressSpan = progressSpan
                     )
@@ -571,6 +585,174 @@ object DownloadManager {
                 }
             }
         )
+    }
+
+    // ---- Direct media-link downloads (native HTTP, byte-accurate progress) ----
+
+    /**
+     * Downloads a link that points straight at a video/audio file (see [DirectLinkSupport]).
+     * A native streaming GET gives smooth byte-based progress, speed and ETA instead of
+     * yt-dlp's generic extractor, which hides progress on small files and cannot
+     * post-process extension-less direct downloads.
+     */
+    private suspend fun runDirectDownload(context: Context, taskId: String, task: DownloadTask) {
+        val urlStr = task.formatId.orEmpty().removePrefix(DIRECT_FORMAT_PREFIX)
+        if (!urlStr.startsWith("http://", ignoreCase = true) &&
+            !urlStr.startsWith("https://", ignoreCase = true)
+        ) {
+            update(taskId) {
+                it.copy(status = DownloadStatus.FAILED, error = "Invalid direct download link.")
+            }
+            return
+        }
+        val result = withContext(Dispatchers.IO) {
+            runCatching { fetchDirectFile(context, taskId, task, urlStr) }
+        }
+        result.fold(
+            onSuccess = { path ->
+                update(taskId) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        progress = 100f,
+                        outputPath = path,
+                        error = null,
+                        speed = "",
+                        eta = ""
+                    )
+                }
+                triggerAutoDriveUpload(taskId, path)
+            },
+            onFailure = { e ->
+                autoDriveUploadIds.remove(taskId)
+                val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
+                if (!canceled) {
+                    update(taskId) {
+                        it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
+                    }
+                }
+            }
+        )
+    }
+
+    private fun fetchDirectFile(
+        context: Context,
+        taskId: String,
+        task: DownloadTask,
+        urlStr: String
+    ): String {
+        var current = urlStr
+        var redirects = 0
+        var conn: HttpURLConnection? = null
+        while (redirects <= 6) {
+            val c = (URL(current).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 20000
+                readTimeout = 30000
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("User-Agent", DIRECT_UA)
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            val code = c.responseCode
+            if (code in 300..399) {
+                val location = c.getHeaderField("Location")
+                c.disconnect()
+                if (location.isNullOrBlank()) throw RuntimeException("HTTP Error $code")
+                current = URL(URL(current), location).toString()
+                redirects++
+                continue
+            }
+            if (code !in 200..299) {
+                c.disconnect()
+                throw RuntimeException("HTTP Error $code")
+            }
+            conn = c
+            break
+        }
+        val c = conn ?: throw RuntimeException("Too many redirects")
+        try {
+            val total = c.contentLengthLong.takeIf { it > 0 } ?: -1L
+            val outDir = getOutputDir(context, task.isAudioOnly)
+            if (!outDir.exists()) outDir.mkdirs()
+            val tmpDir = File(context.cacheDir, "direct").apply { mkdirs() }
+            val tmp = File(tmpDir, "dl_${taskId}_${System.nanoTime()}.part")
+            val ext = DirectLinkSupport.resolveExtension(
+                c.contentType,
+                c.getHeaderField("Content-Disposition"),
+                current,
+                if (task.isAudioOnly) "mp3" else "mp4"
+            )
+            val nameBase = sanitizeFileName(task.title).ifBlank { "download_${System.currentTimeMillis()}" }
+            val startedAt = System.currentTimeMillis()
+            try {
+                c.inputStream.use { input ->
+                    FileOutputStream(tmp).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = 0L
+                        var lastBytes = 0L
+                        var lastTime = 0L
+                        while (true) {
+                            if (_tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED) {
+                                throw RuntimeException("Canceled")
+                            }
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val now = System.currentTimeMillis()
+                            val isFinalChunk = total > 0L && done >= total
+                            if (now - lastTime >= 150L || isFinalChunk) {
+                                val elapsed = (now - startedAt).coerceAtLeast(1L)
+                                val avgBps = done * 1000.0 / elapsed
+                                val instBps = if (lastTime > 0L && now > lastTime) {
+                                    (done - lastBytes) * 1000.0 / (now - lastTime)
+                                } else avgBps
+                                val speedBps = if (instBps > 0) instBps else avgBps
+                                val pct = if (total > 0L) {
+                                    (done * 100.0 / total).toFloat().coerceIn(0f, 100f)
+                                } else 0f
+                                val etaSec = if (total > 0L && speedBps > 0) {
+                                    ((total - done) / speedBps).toLong().coerceAtLeast(0L)
+                                } else -1L
+                                lastBytes = done
+                                lastTime = now
+                                update(taskId) { t ->
+                                    if (t.status == DownloadStatus.CANCELED) t
+                                    else t.copy(
+                                        status = DownloadStatus.RUNNING,
+                                        progress = if (total > 0L) pct else t.progress,
+                                        speed = formatSpeed(speedBps),
+                                        eta = if (etaSec >= 0L) formatEta(etaSec) else "",
+                                        downloadedText = if (total > 0L) {
+                                            "${formatBytesShort(done)} / ${formatBytesShort(total)}"
+                                        } else formatBytesShort(done)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runCatching { tmp.delete() }
+                throw e
+            }
+            val staged = uniqueFile(outDir, "$nameBase.$ext")
+            if (!tmp.renameTo(staged)) {
+                tmp.copyTo(staged, overwrite = true)
+                tmp.delete()
+            }
+            return moveToPublicIfNeeded(context, staged.absolutePath, task.isAudioOnly)
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    private fun formatBytesShort(bytes: Long): String = when {
+        bytes >= 1024L * 1024 * 1024 -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
+        bytes >= 1024L * 1024 -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024))
+        bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> "$bytes B"
     }
 
     private fun triggerAutoDriveUpload(taskId: String, path: String?) {
@@ -638,25 +820,30 @@ object DownloadManager {
                             out.write(buf, 0, n)
                             done += n
                             val nowMs = System.currentTimeMillis()
-                            if (total > 0L) {
-                                val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
-                                if (pct != lastPct || nowMs - lastTime > 400L) {
-                                    val speedBps = if (lastTime > 0L && nowMs > lastTime) {
-                                        (done - lastBytes).toDouble() * 1000.0 / (nowMs - lastTime)
-                                    } else 0.0
-                                    lastPct = pct
-                                    lastTime = nowMs
-                                    lastBytes = done
-                                    val overall = (progressBase + (pct / 100f) * progressSpan).coerceIn(0f, 100f)
-                                    update(taskId) { t ->
-                                        if (t.status == DownloadStatus.CANCELED) t
-                                        else t.copy(
-                                            status = DownloadStatus.RUNNING,
-                                            progress = overall,
-                                            speed = if (speedBps > 0) formatSpeed(speedBps) else t.speed,
-                                            eta = if (speedBps > 0) formatEta(((total - done) / speedBps).toLong().coerceAtLeast(0)) else t.eta
-                                        )
-                                    }
+                            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else -1
+                            if (nowMs - lastTime > 150L || pct != lastPct) {
+                                val speedBps = if (lastTime > 0L && nowMs > lastTime) {
+                                    (done - lastBytes).toDouble() * 1000.0 / (nowMs - lastTime)
+                                } else 0.0
+                                lastPct = pct
+                                lastTime = nowMs
+                                lastBytes = done
+                                val overall = if (total > 0L) {
+                                    (progressBase + (pct / 100f) * progressSpan).coerceIn(0f, 100f)
+                                } else progressBase
+                                update(taskId) { t ->
+                                    if (t.status == DownloadStatus.CANCELED) t
+                                    else t.copy(
+                                        status = DownloadStatus.RUNNING,
+                                        progress = overall,
+                                        speed = if (speedBps > 0) formatSpeed(speedBps) else t.speed,
+                                        eta = if (speedBps > 0 && total > 0L) {
+                                            formatEta(((total - done) / speedBps).toLong().coerceAtLeast(0))
+                                        } else t.eta,
+                                        downloadedText = if (total > 0L) {
+                                            "${formatBytesShort(done)} / ${formatBytesShort(total)}"
+                                        } else formatBytesShort(done)
+                                    )
                                 }
                             }
                         }
