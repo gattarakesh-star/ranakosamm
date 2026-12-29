@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import com.tanakosam.downloader.BuildConfig
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -87,6 +88,13 @@ object DriveManager {
     private fun configFile(): File = File(configDir(), "rclone.conf")
     private fun homeDir(): File = File(configDir(), "home")
 
+    // Tana Kosam's own Google OAuth "Desktop app" client. Without this, rclone uses its
+    // shared client id, which Google rate-limits (HTTP 403 rate_limit_exceeded) and is being
+    // retired during 2026.
+    private fun ownClientId(): String = BuildConfig.DRIVE_CLIENT_ID.trim()
+    private fun ownClientSecret(): String = BuildConfig.DRIVE_CLIENT_SECRET.trim()
+    private fun hasOwnClient(): Boolean = ownClientId().isNotEmpty() && ownClientSecret().isNotEmpty()
+
     fun isAvailable(): Boolean = runCatching {
         val f = rcloneFile()
         f.exists() && f.length() > 1_000_000L
@@ -148,9 +156,14 @@ object DriveManager {
         if (!isAvailable()) throw RuntimeException("rclone component is missing")
         configDir().mkdirs()
         homeDir().mkdirs()
+        val authArgs = mutableListOf("authorize", "drive")
+        if (hasOwnClient()) {
+            authArgs += ownClientId()
+            authArgs += ownClientSecret()
+        }
+        authArgs += "--auth-no-open-browser"
         val pb = ProcessBuilder(
-            listOf(rcloneFile().absolutePath, "--config", configFile().absolutePath) +
-                listOf("authorize", "drive", "--auth-no-open-browser")
+            listOf(rcloneFile().absolutePath, "--config", configFile().absolutePath) + authArgs
         )
         pb.redirectErrorStream(true)
         applyEnv(pb)
@@ -235,7 +248,9 @@ object DriveManager {
                         ?: throw RuntimeException("That is not an rclone token JSON")
                     configDir().mkdirs()
                     homeDir().mkdirs()
-                    saveConfig(token)
+                    // Pasted tokens usually come from `rclone authorize "drive"` with rclone's
+                    // default client, so only the in-app browser flow uses our own client.
+                    saveConfig(token, useOwnClient = false)
                     try {
                         verifyOrThrow(token)
                     } catch (e: Throwable) {
@@ -536,13 +551,17 @@ object DriveManager {
             ?.takeIf { it.optString("access_token").isNotBlank() }
     }
 
-    private fun saveConfig(token: JSONObject) {
+    private fun saveConfig(token: JSONObject, useOwnClient: Boolean = true) {
         configDir().mkdirs()
         homeDir().mkdirs()
         val content = buildString {
             appendLine("[$REMOTE]")
             appendLine("type = drive")
             appendLine("scope = drive")
+            if (useOwnClient && hasOwnClient()) {
+                appendLine("client_id = ${ownClientId()}")
+                appendLine("client_secret = ${ownClientSecret()}")
+            }
             appendLine("token = ${token.toString()}")
         }
         configFile().writeText(content)

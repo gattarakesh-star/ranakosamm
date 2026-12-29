@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -14,8 +16,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 21
-        versionName = "1.16.1"
+        versionCode = 22
+        versionName = "1.16.2"
 
         // Optional build-time defaults for cloud upload (Oracle worker). Example:
         //   gradle assembleRelease -Ptanakosam.cloudWorkerUrl=https://your-vm:8080 -Ptanakosam.cloudApiKey=secret
@@ -25,6 +27,23 @@ android {
             .replace("\\", "\\\\").replace("\"", "\\\"")
         buildConfigField("String", "CLOUD_WORKER_URL", "\"$cloudWorkerUrl\"")
         buildConfigField("String", "CLOUD_API_KEY", "\"$cloudApiKey\"")
+
+        // Own Google OAuth "Desktop app" client for Drive sign-in (rclone uses its shared
+        // client by default, which Google rate-limits). Stored in gitignored local.properties
+        // so the client secret is not published in the repo:
+        //   tanakosam.driveClientId=...apps.googleusercontent.com
+        //   tanakosam.driveClientSecret=...
+        val localProps = Properties().apply {
+            val localFile = rootProject.file("local.properties")
+            if (localFile.exists()) {
+                localFile.inputStream().use { load(it) }
+            }
+        }
+        fun secretValue(key: String): String =
+            (project.findProperty(key) as String? ?: localProps.getProperty(key) ?: "")
+                .replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "DRIVE_CLIENT_ID", "\"${secretValue("tanakosam.driveClientId")}\"")
+        buildConfigField("String", "DRIVE_CLIENT_SECRET", "\"${secretValue("tanakosam.driveClientSecret")}\"")
 
         ndk {
             // Standalone APK: bundle ARM64 only (this device/target)
