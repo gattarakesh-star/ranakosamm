@@ -26,6 +26,7 @@ const DEFAULT_REPO = "gattarakesh-star/tanakosamm";
 const DEFAULT_WORKFLOW = "cloud-download.yml";
 const DEFAULT_REF = "main";
 const REMOTE_DIR = "gdrive:TanaKosam";
+const MAX_COOKIES_CHARS = 30000;
 
 function jsonResponse(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
@@ -73,6 +74,49 @@ function bytesToHex(bytes) {
   let out = "";
   for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
   return out;
+}
+
+function clampCookies(raw) {
+  const clean = String(raw || "").replace(/\r\n?/g, "\n").trim();
+  if (!clean) return "";
+  if (clean.length <= MAX_COOKIES_CHARS) return clean + "\n";
+  let out = "";
+  for (const line of clean.split("\n")) {
+    if (out.length + line.length + 1 > MAX_COOKIES_CHARS) break;
+    out += line + "\n";
+  }
+  return out;
+}
+
+async function progressKeyFor(env, jobId) {
+  const mac = await hmacSha256(
+    textBytes(String(env.WORKER_API_KEY || "")),
+    textBytes(`progress:${jobId}`)
+  );
+  return bytesToHex(mac);
+}
+
+async function putProgress(env, jobId, entry) {
+  if (!env.PROGRESS) return;
+  try {
+    await env.PROGRESS.put(`progress:${jobId}`, JSON.stringify(entry), {
+      expirationTtl: 86400,
+    });
+  } catch (e) {
+    // Live progress is best-effort; the GitHub run status still drives completion.
+  }
+}
+
+async function getProgress(env, jobId) {
+  if (!env.PROGRESS) return null;
+  try {
+    const raw = await env.PROGRESS.get(`progress:${jobId}`);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? obj : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 async function sha256(bytes) {
@@ -221,6 +265,11 @@ async function handleSubmit(request, env) {
   let formatArgs = Array.isArray(body.format_args) ? body.format_args : [];
   if (formatArgs.length > 40) formatArgs = formatArgs.slice(0, 40);
   formatArgs = formatArgs.map((a) => String(a).slice(0, 500));
+  const quality = /^\d{3,4}p$/.test(String(body.quality || "").trim().toLowerCase())
+    ? String(body.quality).trim().toLowerCase()
+    : "";
+  const audioOnly = Boolean(body.audio_only) || formatArgs.includes("-x");
+  const cookies = clampCookies(body.cookies || body.drive_cookies || "");
 
   let sizeHint = 0n;
   try {
@@ -242,12 +291,30 @@ async function handleSubmit(request, env) {
 
   const jobId = `${Date.now().toString(36)}-${bytesToHex(crypto.getRandomValues(new Uint8Array(8)))}`;
   const directExt = String(body.direct_ext || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8);
+  const origin = new URL(request.url).origin;
+  const progressUrl = `${origin}/api/jobs/${jobId}/progress`;
+  const progressKey = await progressKeyFor(env, jobId);
+  const runnerPayload = JSON.stringify({
+    token: tokenObj,
+    client_id: clientId,
+    client_secret: clientSecret,
+    quality: quality,
+    audio_only: audioOnly,
+    cookies: cookies,
+    progress_url: progressUrl,
+    progress_key: progressKey,
+  });
   let encrypted;
   try {
-    encrypted = await encryptForWorkflow(tokenJson);
+    encrypted = await encryptForWorkflow(runnerPayload);
   } catch (e) {
     return jsonResponse({ error: "Cloud encryption failed" }, 500);
   }
+  await putProgress(env, jobId, {
+    phase: "queued",
+    progress: 5.0,
+    message: "Sending job to GitHub cloud",
+  });
 
   const inputs = {
     job_id: jobId,
@@ -293,11 +360,70 @@ async function findRun(env, jobId) {
   return res.data.workflow_runs.find((r) => r && r.display_title === wanted) || null;
 }
 
+async function failureDetail(env, runId, conclusion) {
+  try {
+    const res = await githubApi(env, "GET", `/repos/${routeConfig(env).repo}/actions/runs/${runId}/jobs`);
+    if (res.status === 200 && res.data && Array.isArray(res.data.jobs)) {
+      for (const job of res.data.jobs) {
+        if (job && job.conclusion && job.conclusion !== "success") {
+          const step = (job.steps || []).find((st) => st && st.conclusion && st.conclusion !== "success" && st.conclusion !== "skipped");
+          if (step && step.name) return `Cloud runner failed at: ${step.name}`;
+        }
+      }
+    }
+  } catch (e) {
+    // ignore lookup errors
+  }
+  return `GitHub cloud job failed (${conclusion || "unknown"})`;
+}
+
 async function handleStatus(jobId, env) {
   const parsed = parseJobId(jobId);
   if (!parsed) return jsonResponse({ error: "job not found" }, 404);
   if (!env.GITHUB_TOKEN) {
     return jsonResponse({ error: "Cloud worker is not configured (GitHub token missing)" }, 503);
+  }
+
+  const live = await getProgress(env, jobId);
+  if (live) {
+    const phase = String(live.phase || "");
+    if (phase === "completed") {
+      return jsonResponse({
+        job_id: jobId,
+        status: "completed",
+        progress: 100.0,
+        message: String(live.message || "Uploaded to Google Drive"),
+        route: "github",
+        remote_path: String(live.remote_path || REMOTE_DIR),
+      });
+    }
+    if (phase === "failed") {
+      return jsonResponse({
+        job_id: jobId,
+        status: "failed",
+        progress: 0.0,
+        message: String(live.message || "Cloud job failed"),
+        route: "github",
+        remote_path: "",
+      });
+    }
+    if (["starting", "downloading", "merging", "uploading"].includes(phase)) {
+      const liveAge = Date.now() - Number(live.updated || 0);
+      if (liveAge >= 0 && liveAge < 90000) {
+        const uploading = phase === "uploading";
+        const rawProgress = Number(live.progress);
+        const floor = uploading ? 74.0 : 15.0;
+        const progress = Math.min(99.0, Math.max(floor, Number.isFinite(rawProgress) ? rawProgress : floor));
+        return jsonResponse({
+          job_id: jobId,
+          status: uploading ? "uploading" : "downloading",
+          progress: progress,
+          message: String(live.message || (uploading ? "Uploading to Google Drive" : "Working on GitHub cloud")),
+          route: "github",
+          remote_path: "",
+        });
+      }
+    }
   }
 
   let run = null;
@@ -334,21 +460,42 @@ async function handleStatus(jobId, env) {
         remote_path: REMOTE_DIR,
       });
     }
+    let message = "";
+    if (live && String(live.phase || "") === "failed" && live.message) {
+      message = String(live.message);
+    } else {
+      message = await failureDetail(env, run.id, conclusion);
+    }
     return jsonResponse({
       job_id: jobId,
       status: "failed",
       progress: 0.0,
-      message: `GitHub cloud job failed (${conclusion || "unknown"})`,
+      message: message,
       route: "github",
       remote_path: "",
     });
   }
   if (status === "in_progress") {
+    const phase = live ? String(live.phase || "") : "";
+    if (live && ["starting", "downloading", "merging", "uploading"].includes(phase)) {
+      const uploading = phase === "uploading";
+      const rawProgress = Number(live.progress);
+      const floor = uploading ? 74.0 : 15.0;
+      const progress = Math.min(99.0, Math.max(floor, Number.isFinite(rawProgress) ? rawProgress : floor));
+      return jsonResponse({
+        job_id: jobId,
+        status: uploading ? "uploading" : "downloading",
+        progress: progress,
+        message: String(live.message || (uploading ? "Uploading to Google Drive" : "Working on GitHub cloud")),
+        route: "github",
+        remote_path: "",
+      });
+    }
     return jsonResponse({
       job_id: jobId,
       status: "downloading",
-      progress: 45.0,
-      message: "Downloading & uploading on GitHub cloud",
+      progress: 15.0,
+      message: "Starting GitHub runner",
       route: "github",
       remote_path: "",
     });
@@ -356,11 +503,48 @@ async function handleStatus(jobId, env) {
   return jsonResponse({
     job_id: jobId,
     status: "queued",
-    progress: 15.0,
+    progress: 10.0,
     message: "Waiting for GitHub runner",
     route: "github",
     remote_path: "",
   });
+}
+
+async function handleProgress(request, env, jobId) {
+  const parsed = parseJobId(jobId);
+  if (!parsed) return jsonResponse({ error: "job not found" }, 404);
+  if (!env.PROGRESS) return jsonResponse({ error: "progress store not configured" }, 503);
+  let raw;
+  try {
+    raw = await request.text();
+  } catch {
+    return jsonResponse({ error: "invalid body" }, 400);
+  }
+  if (!raw || raw.length > 4096) return jsonResponse({ error: "invalid progress body" }, 400);
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return jsonResponse({ error: "invalid JSON" }, 400);
+  }
+  const expected = await progressKeyFor(env, jobId);
+  if (!safeEqual(String(body.key || ""), expected)) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+  const allowed = new Set(["starting", "downloading", "merging", "uploading", "completed", "failed", "queued"]);
+  const phase = allowed.has(String(body.phase || "")) ? String(body.phase) : "downloading";
+  let progress = Number(body.progress);
+  if (!Number.isFinite(progress)) progress = 0;
+  progress = Math.max(0, Math.min(100, progress));
+  const entry = {
+    phase: phase,
+    progress: Math.round(progress * 10) / 10,
+    message: String(body.message || "").slice(0, 400),
+    remote_path: String(body.remote_path || "").slice(0, 300),
+    updated: Date.now(),
+  };
+  await putProgress(env, jobId, entry);
+  return jsonResponse({ ok: true });
 }
 
 export default {
@@ -372,8 +556,13 @@ export default {
           ok: true,
           github: Boolean(env.GITHUB_TOKEN),
           service: "cloudflare",
+          progress: Boolean(env.PROGRESS),
           max_bytes: Number(MAX_CLOUD_BYTES),
         });
+      }
+      const progressMatch = /^\/api\/jobs\/([^/]+)\/progress$/.exec(url.pathname);
+      if (request.method === "POST" && progressMatch) {
+        return await handleProgress(request, env, decodeURIComponent(progressMatch[1]));
       }
       if (url.pathname === "/api/jobs" || url.pathname.startsWith("/api/jobs/")) {
         if (!env.WORKER_API_KEY || !safeEqual(request.headers.get("X-Api-Key") || "", env.WORKER_API_KEY)) {

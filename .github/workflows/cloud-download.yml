@@ -65,13 +65,17 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg rclone openssl python3
+          sudo apt-get install -y -qq ffmpeg rclone openssl python3 unzip
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/yt-dlp" \
             "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
           chmod +x "$HOME/.local/bin/yt-dlp"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://deno.land/install.sh | sh
+          echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.deno/bin:$PATH"
           yt-dlp --version
+          deno --version | head -1
           rclone version | head -1
 
       - name: Download and upload to Google Drive
@@ -149,6 +153,21 @@ jobs:
           with open("out/rclone.conf", "w") as f:
               f.write("\n".join(lines) + "\n")
           os.chmod("out/rclone.conf", 0o600)
+          extra = payload if isinstance(payload, dict) else {}
+          cookies = extra.get("cookies") if isinstance(extra.get("cookies"), str) else ""
+          if cookies:
+              with open("out/cookies.txt", "w") as f:
+                  f.write(cookies if cookies.endswith("\n") else cookies + "\n")
+              os.chmod("out/cookies.txt", 0o600)
+          meta = {
+              "quality": str(extra.get("quality") or ""),
+              "is_audio_only": bool(extra.get("audio_only")),
+              "cookies_file": "out/cookies.txt" if cookies else "",
+              "progress_url": str(extra.get("progress_url") or ""),
+              "progress_key": str(extra.get("progress_key") or ""),
+          }
+          with open("out/meta.json", "w") as f:
+              json.dump(meta, f)
           PY
           rm -f out/private.pem out/key.enc out/key.txt out/token.enc out/token.json
           unset KEYPAIR
@@ -157,6 +176,13 @@ jobs:
           import base64, json, os
           raw = os.environ.get("FORMAT_ARGS_B64") or ""
           args = json.loads(base64.b64decode(raw).decode("utf-8")) if raw else []
+          try:
+              with open("out/meta.json", "r") as f:
+                  meta = json.load(f)
+          except Exception:
+              meta = {}
+          cookies_rel = str(meta.get("cookies_file") or "")
+          cookies_file = os.path.abspath(cookies_rel) if cookies_rel else ""
           job = {
               "job_id": os.environ.get("JOB_ID", ""),
               "url": os.environ.get("JOB_URL", ""),
@@ -166,11 +192,17 @@ jobs:
               "thumbnail_url": os.environ.get("THUMBNAIL_URL", ""),
               "is_direct": (os.environ.get("IS_DIRECT", "false").lower() == "true"),
               "direct_ext": os.environ.get("DIRECT_EXT", ""),
+              "quality": str(meta.get("quality") or ""),
+              "is_audio_only": bool(meta.get("is_audio_only")),
+              "cookies_file": cookies_file,
+              "progress_url": str(meta.get("progress_url") or ""),
+              "progress_key": str(meta.get("progress_key") or ""),
               "remote_dir": "gdrive:TanaKosam",
           }
           with open("out/job.json", "w") as f:
               json.dump(job, f)
           PY
+          rm -f out/meta.json
 
           python3 cloud/cloud_job.py --job-json out/job.json
 

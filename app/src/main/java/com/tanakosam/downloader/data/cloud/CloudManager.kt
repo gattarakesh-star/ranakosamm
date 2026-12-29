@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.data.download.DownloadManager
+import com.tanakosam.downloader.data.download.DownloadNaming
 import com.tanakosam.downloader.data.download.DownloadStatus
 import com.tanakosam.downloader.data.download.DownloadTask
 import java.io.File
@@ -100,11 +101,12 @@ object CloudManager {
             createdAt = System.currentTimeMillis(),
             isCloud = true,
             cloudMessage = "Sending to cloud",
-            cloudSizeHint = sizeHintBytes.coerceAtLeast(0L)
+            cloudSizeHint = sizeHintBytes.coerceAtLeast(0L),
+            cloudDirectExt = directExt
         )
         _tasks.update { listOf(task) + it }
         persist()
-        scope.launch { startJob(ctx, task, directExt) }
+        scope.launch { startJob(ctx, task) }
         return task
     }
 
@@ -133,7 +135,7 @@ object CloudManager {
         persist()
     }
 
-    private suspend fun startJob(ctx: Context, task: DownloadTask, directExt: String? = null) {
+    private suspend fun startJob(ctx: Context, task: DownloadTask) {
         try {
             val settings = TanaKosamApp.instance.settings
             val base = settings.cloudWorkerUrl.trim().trimEnd('/')
@@ -177,7 +179,10 @@ object CloudManager {
                 put("format_label", task.formatLabel)
                 put("is_thumbnail", isThumbnail)
                 put("is_direct", isDirect)
-                put("direct_ext", directExt ?: "")
+                put("direct_ext", task.cloudDirectExt ?: "")
+                put("audio_only", task.isAudioOnly)
+                put("quality", if (task.isAudioOnly) "" else DownloadNaming.qualityFromLabel(task.formatLabel).orEmpty())
+                put("cookies", readCookies(ctx))
                 put("format_args", JSONArray(formatArgs))
                 put("drive_token", JSONObject(driveAuth.tokenJson))
                 put("drive_client_id", driveAuth.clientId)
@@ -305,13 +310,24 @@ object CloudManager {
         updateTask(taskId) {
             it.copy(
                 status = DownloadStatus.FAILED,
-                error = message,
+                error = friendlyCloudFailure(message),
                 speed = "",
                 eta = "",
                 cloudMessage = null
             )
         }
         persist()
+    }
+
+    private fun friendlyCloudFailure(message: String): String {
+        val lower = message.lowercase()
+        return when {
+            lower.contains("not a bot") || lower.contains("sign in to confirm") ->
+                "YouTube blocked the cloud runner (bot check). Add cookies in Settings → Cookies and retry, or download locally."
+            lower.contains("no supported javascript") ->
+                "Cloud runner could not run YouTube's JavaScript check. Try again or download locally."
+            else -> message
+        }
     }
 
     private fun friendlyError(msg: String, code: Int): String = when {
@@ -334,6 +350,13 @@ object CloudManager {
         val clientId: String,
         val clientSecret: String
     )
+
+    /** Cookies saved from Settings → Cookies; encrypted and sent to the runner for YouTube. */
+    private fun readCookies(ctx: Context): String = runCatching {
+        val f = File(ctx.filesDir, "ytdlp_cookies.txt")
+        if (!f.exists() || f.length() <= 0L || f.length() > 300_000L) return ""
+        f.readText()
+    }.getOrDefault("")
 
     private fun readDriveAuth(ctx: Context): CloudDriveAuth? = runCatching {
         val f = File(ctx.filesDir, "rclone/rclone.conf")
@@ -386,7 +409,8 @@ object CloudManager {
                     cloudJobId = o.optString("cloudJobId").takeIf { it.isNotBlank() },
                     cloudRoute = o.optString("cloudRoute").takeIf { it.isNotBlank() },
                     cloudMessage = o.optString("cloudMessage").takeIf { it.isNotBlank() },
-                    cloudSizeHint = o.optLong("cloudSizeHint", 0L)
+                    cloudSizeHint = o.optLong("cloudSizeHint", 0L),
+                    cloudDirectExt = o.optString("cloudDirectExt").takeIf { it.isNotBlank() }
                 )
             }.filter { it.id.isNotBlank() && it.url.isNotBlank() }
         }.getOrDefault(emptyList())
@@ -416,6 +440,7 @@ object CloudManager {
                     put("cloudRoute", t.cloudRoute ?: "")
                     put("cloudMessage", t.cloudMessage ?: "")
                     put("cloudSizeHint", t.cloudSizeHint)
+                    put("cloudDirectExt", t.cloudDirectExt ?: "")
                 }
             )
         }

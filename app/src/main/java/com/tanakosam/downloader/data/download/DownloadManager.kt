@@ -351,10 +351,18 @@ object DownloadManager {
             }
 
             val engine = TanaKosamApp.instance.engine
-            val safeTitle = sanitizeFileName(current.title).ifBlank { "video_${System.currentTimeMillis()}" }
+            val fallbackTitle = if (current.isAudioOnly) "audio_${System.currentTimeMillis()}" else "video_${System.currentTimeMillis()}"
+            val safeTitle = DownloadNaming.baseName(current.title, fallbackTitle)
+            val labelQuality = DownloadNaming.qualityFromLabel(current.formatLabel)
+            val initialStem = DownloadNaming.initialStem(
+                title = current.title,
+                formatLabel = current.formatLabel,
+                isAudioOnly = current.isAudioOnly,
+                fallback = fallbackTitle
+            )
             val outDir = getOutputDir(context, current.isAudioOnly)
             if (!outDir.exists()) outDir.mkdirs()
-            val outTemplate = File(outDir, "${safeTitle}_%(id)s.%(ext)s").absolutePath
+            val outTemplate = File(outDir, "$initialStem.%(ext)s").absolutePath
 
             val request = YoutubeDLRequest(current.url)
             buildFormatOptions(request, current)
@@ -365,6 +373,9 @@ object DownloadManager {
             request.addOption("--embed-thumbnail")
             request.addOption("--embed-metadata")
             request.addOption("--print", "after_move:filepath")
+            // Print the real downloaded height after merging so the final video file can be
+            // named "<title> <height>p.<ext>" even for labels like "Best quality".
+            request.addOption("--print", "after_move:__HEIGHT__%(height)s")
             // "--print" implies quiet mode, which hides all download progress lines unless
             // "--progress" is also passed. Without it the UI stays at 0% until completion.
             request.addOption("--progress")
@@ -390,7 +401,13 @@ object DownloadManager {
             val result = engine.download(request, taskId) { p -> onProgress(taskId, p) }
             result.fold(
                 onSuccess = { output ->
-                    val finalPath = extractPath(output) ?: findLatestFile(outDir, safeTitle)
+                    val rawPath = extractPath(output) ?: findLatestFile(outDir, safeTitle)
+                    val actualHeight = parsePrintedHeight(output)
+                    val finalPath = if (rawPath != null && !current.isAudioOnly) {
+                        renameVideoWithQuality(rawPath, safeTitle, labelQuality, actualHeight)
+                    } else {
+                        rawPath
+                    }
                     val publicPath = finalPath?.let { moveToPublicIfNeeded(context, it, current.isAudioOnly) } ?: finalPath
                     update(taskId) {
                         it.copy(
@@ -829,7 +846,7 @@ object DownloadManager {
         }
         val result = withContext(Dispatchers.IO) {
             runCatching {
-                val baseTitle = sanitizeFileName(task.title).ifBlank { "instagram_${System.currentTimeMillis()}" }
+                val baseTitle = DownloadNaming.baseName(task.title, "instagram_${System.currentTimeMillis()}")
                 val saved = mutableListOf<String>()
                 for ((index, url) in urls.withIndex()) {
                     val stateNow = _tasks.value.find { it.id == taskId }?.status
@@ -995,7 +1012,7 @@ object DownloadManager {
                 current,
                 if (task.isAudioOnly) "mp3" else "mp4"
             )
-            val nameBase = sanitizeFileName(task.title).ifBlank { "download_${System.currentTimeMillis()}" }
+            val nameBase = DownloadNaming.baseName(task.title, "download_${System.currentTimeMillis()}")
             val sessionStarted = System.currentTimeMillis()
             try {
                 c.inputStream.use { input ->
@@ -1093,7 +1110,7 @@ object DownloadManager {
     }
 
     private fun fetchThumbnail(context: Context, taskId: String, title: String, urlStr: String): String {
-        val safeTitle = sanitizeFileName(title).ifBlank { "thumbnail" }
+        val safeTitle = DownloadNaming.baseName(title, "thumbnail")
         return fetchImageFile(
             context = context,
             taskId = taskId,
@@ -1277,8 +1294,33 @@ object DownloadManager {
         return File(base, "TanaKosam")
     }
 
-    private fun sanitizeFileName(name: String): String {
-        return name.replace(Regex("[\\\\/:*?\"<>|]"), "_").replace(Regex("\\s+"), " ").trim().take(80)
+    private fun sanitizeFileName(name: String): String = DownloadNaming.sanitize(name)
+
+    private fun parsePrintedHeight(output: String): Int? =
+        output.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("__HEIGHT__") }
+            ?.removePrefix("__HEIGHT__")
+            ?.trim()
+            ?.toIntOrNull()
+            ?.takeIf { it in 144..8640 }
+
+    /** Renames a downloaded video to "<title> <height>p.<ext>" (no video id or codec text). */
+    private fun renameVideoWithQuality(
+        path: String,
+        base: String,
+        labelQuality: String?,
+        actualHeight: Int?
+    ): String {
+        val src = File(path)
+        if (!src.exists()) return path
+        val ext = src.extension
+        val stem = DownloadNaming.finalVideoStem(base, labelQuality, actualHeight)
+        val desired = if (ext.isBlank()) stem else "$stem.$ext"
+        if (src.name == desired) return path
+        val dir = src.parentFile ?: return path
+        val target = uniqueFile(dir, desired)
+        return if (src.renameTo(target)) target.absolutePath else path
     }
 
     private fun extractPath(output: String): String? {

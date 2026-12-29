@@ -137,11 +137,20 @@ def run_local_job(job_id):
             "job_id": job_id,
             "url": job["url"] if not job.get("is_thumbnail") else (job.get("thumbnail_url") or job.get("url")),
             "title": job.get("title") or "",
+            "quality": job.get("quality") or "",
+            "is_audio_only": bool(job.get("audio_only")),
             "format_args": job.get("format_args") or [],
             "is_thumbnail": bool(job.get("is_thumbnail")),
             "thumbnail_url": job.get("thumbnail_url") or "",
             "remote_dir": REMOTE_DIR,
         }
+        cookies = job.get("cookies") or ""
+        if cookies:
+            cpath = os.path.join(workdir, "cookies.txt")
+            with open(cpath, "w") as f:
+                f.write(cookies if cookies.endswith("\n") else cookies + "\n")
+            os.chmod(cpath, 0o600)
+            payload["cookies_file"] = cpath
         with open(jobjson, "w") as f:
             json.dump(payload, f)
         os.chmod(jobjson, 0o600)
@@ -366,13 +375,18 @@ def run_github_job(job_id, body, token_json):
     try:
         update_job(job_id, status="queued", progress=5.0, message="Sending job to GitHub cloud")
         token_obj = json.loads(token_json)
+        format_args = body.get("format_args") or []
         payload_json = json.dumps({
             "token": token_obj,
             "client_id": str(body.get("drive_client_id") or ""),
             "client_secret": str(body.get("drive_client_secret") or ""),
+            "quality": str(body.get("quality") or ""),
+            "audio_only": bool(body.get("audio_only")) or ("-x" in format_args),
+            "cookies": str(body.get("cookies") or ""),
+            "progress_url": "",
+            "progress_key": "",
         })
         enc_key, enc_token = encrypt_for_workflow(payload_json)
-        format_args = body.get("format_args") or []
         inputs = {
             "job_id": job_id,
             "url": str(body.get("url") or body.get("thumbnail_url") or ""),
@@ -557,6 +571,9 @@ class Handler(BaseHTTPRequestHandler):
                 "thumbnail_url": str(body.get("thumbnail_url") or ""),
                 "format_args": format_args,
                 "is_thumbnail": is_thumbnail,
+                "quality": str(body.get("quality") or ""),
+                "audio_only": bool(body.get("audio_only")) or ("-x" in format_args),
+                "cookies": str(body.get("cookies") or ""),
                 "status": "queued",
                 "progress": 0.0,
                 "message": "Queued",

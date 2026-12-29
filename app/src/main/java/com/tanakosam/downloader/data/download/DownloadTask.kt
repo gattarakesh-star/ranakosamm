@@ -24,5 +24,6 @@ data class DownloadTask(
     val cloudJobId: String? = null,
     val cloudRoute: String? = null,
     val cloudMessage: String? = null,
-    val cloudSizeHint: Long = 0L
+    val cloudSizeHint: Long = 0L,
+    val cloudDirectExt: String? = null
 )
