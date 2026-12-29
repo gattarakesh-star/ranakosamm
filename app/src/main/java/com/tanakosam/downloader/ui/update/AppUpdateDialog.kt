@@ -27,14 +27,16 @@ import androidx.compose.ui.unit.sp
 import com.tanakosam.downloader.BuildConfig
 import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
+import com.tanakosam.downloader.data.update.UpdateDownloadControl
+import com.tanakosam.downloader.data.update.UpdateDownloadOutcome
 import com.tanakosam.downloader.ui.common.formatBytes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Shows a new app version (name + release notes) and handles download, signature
- * verification and the Android install prompt.
+ * Shows a new app version (name + release notes) and handles download, pause/resume, cancel,
+ * signature verification and the Android install prompt.
  */
 @Composable
 fun AppUpdateDialog(
@@ -45,31 +47,56 @@ fun AppUpdateDialog(
     val scope = rememberCoroutineScope()
     val manager = remember { AppUpdateManager(context) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    var busy by remember { mutableStateOf(false) }
+    val control = remember { UpdateDownloadControl() }
+
+    var downloading by remember { mutableStateOf(false) }
+    var paused by remember { mutableStateOf(false) }
+    var canceling by remember { mutableStateOf(false) }
+    var verifying by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(-1) }
     var downloadedBytes by remember { mutableStateOf(0L) }
     var totalBytes by remember { mutableStateOf(info.apkSizeBytes ?: -1L) }
-    var downloading by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
-    fun startUpdate() {
-        if (busy) return
+    fun cancelActiveDownload() {
+        if (verifying || canceling) return
+        if (paused) {
+            manager.discardPartialUpdate(info.versionName)
+            control.requestCancel()
+            onDismiss()
+            return
+        }
+        if (downloading) {
+            canceling = true
+            status = "Canceling update…"
+            error = null
+            control.requestCancel()
+        } else {
+            onDismiss()
+        }
+    }
+
+    fun launchDownload() {
+        if (downloading || verifying || canceling) return
         error = null
         if (!manager.canInstallPackages()) {
             manager.openInstallPermissionSettings()
             error = "Allow \"Install unknown apps\" for Tana Kosam, then tap Update now again."
             return
         }
-        busy = true
+        control.clearPause()
         downloading = true
-        progress = 0
-        downloadedBytes = 0L
-        totalBytes = info.apkSizeBytes ?: -1L
+        paused = false
         status = "Downloading update…"
         scope.launch {
-            val download = withContext(Dispatchers.IO) {
-                manager.downloadApk(info.apkUrl, info.versionName, info.apkSizeBytes) { done, total ->
+            val result = withContext(Dispatchers.IO) {
+                manager.downloadApk(
+                    url = info.apkUrl,
+                    versionName = info.versionName,
+                    expectedSizeBytes = info.apkSizeBytes,
+                    control = control
+                ) { done, total ->
                     mainHandler.post {
                         downloadedBytes = done
                         if (total > 0L) totalBytes = total
@@ -79,35 +106,93 @@ fun AppUpdateDialog(
                     }
                 }
             }
-            download.fold(
-                onSuccess = { file ->
-                    downloading = false
-                    progress = 100
-                    status = "Verifying update…"
-                    val install = withContext(Dispatchers.IO) {
-                        manager.verifyApk(file).mapCatching { manager.installApk(file).getOrThrow() }
-                    }
-                    install.fold(
-                        onSuccess = {
-                            busy = false
-                            onDismiss()
-                        },
-                        onFailure = { e ->
-                            busy = false
-                            error = e.message ?: "Update failed"
+            result.fold(
+                onSuccess = { outcome ->
+                    when (outcome.outcome) {
+                        UpdateDownloadOutcome.PAUSED -> {
+                            downloading = false
+                            paused = true
+                            canceling = false
+                            status = "Update paused"
                         }
-                    )
+                        UpdateDownloadOutcome.CANCELED -> {
+                            downloading = false
+                            paused = false
+                            canceling = false
+                            manager.discardPartialUpdate(info.versionName)
+                            onDismiss()
+                        }
+                        UpdateDownloadOutcome.COMPLETED -> {
+                            downloading = false
+                            paused = false
+                            canceling = false
+                            progress = 100
+                            status = "Verifying update…"
+                            verifying = true
+                            val file = outcome.file
+                            val install = if (file == null) {
+                                Result.failure(RuntimeException("Update file not found"))
+                            } else {
+                                withContext(Dispatchers.IO) {
+                                    manager.verifyApk(file).mapCatching { manager.installApk(file).getOrThrow() }
+                                }
+                            }
+                            verifying = false
+                            install.fold(
+                                onSuccess = {
+                                    status = ""
+                                    onDismiss()
+                                },
+                                onFailure = { e ->
+                                    error = e.message ?: "Update failed"
+                                    status = ""
+                                }
+                            )
+                        }
+                    }
                 },
                 onFailure = { e ->
-                    busy = false
-                    error = e.message ?: "Download failed"
+                    downloading = false
+                    paused = false
+                    canceling = false
+                    if (control.canceled) {
+                        manager.discardPartialUpdate(info.versionName)
+                        onDismiss()
+                    } else {
+                        error = e.message ?: "Download failed"
+                        status = ""
+                    }
                 }
             )
         }
     }
 
+    fun startFreshUpdate() {
+        if (downloading || verifying || canceling) return
+        error = null
+        progress = 0
+        downloadedBytes = 0L
+        totalBytes = info.apkSizeBytes ?: -1L
+        paused = false
+        control.reset()
+        launchDownload()
+    }
+
+    fun pauseUpdate() {
+        if (!downloading || paused || canceling) return
+        status = "Pausing…"
+        control.requestPause()
+    }
+
+    val active = downloading || paused || verifying || canceling
+    val progressVisible = (downloading || paused) && !canceling && !verifying
+
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        onDismissRequest = {
+            if (!verifying) {
+                if (downloading || paused) cancelActiveDownload() else onDismiss()
+            }
+        },
         title = {
             Text(
                 "New update available",
@@ -134,14 +219,14 @@ fun AppUpdateDialog(
                         lineHeight = 18.sp
                     )
                 }
-                if (busy) {
+                if (active || status.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
                     Text(
                         status,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (downloading) {
+                    if (progressVisible) {
                         val total = totalBytes
                         val progressText = when {
                             progress in 0..100 && total > 0L ->
@@ -162,13 +247,18 @@ fun AppUpdateDialog(
                             )
                         }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    if (progress in 0..99) {
-                        LinearProgressIndicator(
-                            progress = progress / 100f,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    } else {
+                    if (progressVisible) {
+                        Spacer(Modifier.height(6.dp))
+                        if (progress in 0..100) {
+                            LinearProgressIndicator(
+                                progress = progress / 100f,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    } else if (verifying || canceling) {
+                        Spacer(Modifier.height(6.dp))
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }
@@ -180,7 +270,7 @@ fun AppUpdateDialog(
                         color = MaterialTheme.colorScheme.error
                     )
                 }
-                if (!busy && !manager.canInstallPackages()) {
+                if (!active && !manager.canInstallPackages()) {
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "Android will ask you to allow \"Install unknown apps\" for Tana Kosam the first time.",
@@ -191,13 +281,43 @@ fun AppUpdateDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { startUpdate() }, enabled = !busy) {
-                Text(if (busy) "Updating…" else "Update now")
+            when {
+                verifying -> {
+                    TextButton(onClick = {}, enabled = false) {
+                        Text("Updating…")
+                    }
+                }
+                canceling -> {
+                    TextButton(onClick = {}, enabled = false) {
+                        Text("Canceling…")
+                    }
+                }
+                downloading -> {
+                    TextButton(onClick = { pauseUpdate() }) {
+                        Text("Pause")
+                    }
+                }
+                paused -> {
+                    TextButton(onClick = { launchDownload() }) {
+                        Text("Resume")
+                    }
+                }
+                else -> {
+                    TextButton(onClick = { startFreshUpdate() }) {
+                        Text(if (error != null) "Try again" else "Update now")
+                    }
+                }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) {
-                Text("Cancel")
+            if (downloading || paused) {
+                TextButton(onClick = { cancelActiveDownload() }) {
+                    Text("Cancel")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel")
+                }
             }
         }
     )

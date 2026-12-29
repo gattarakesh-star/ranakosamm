@@ -317,6 +317,20 @@ object DriveManager {
         !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }.getOrDefault(false)
 
+    /**
+     * True when the active connection is Wi-Fi (or another unmetered network).
+     * Details uses this to keep "Upload to Google Drive" from downloading/uploading
+     * over the user's mobile data plan.
+     */
+    fun isOnUnmeteredNetwork(): Boolean = runCatching {
+        val cm = ctx().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }.getOrDefault(false)
+
     private fun shouldAskBeforeMobileUpload(): Boolean = runCatching {
         TanaKosamApp.instance.settings.askMobileDataForDriveUpload
     }.getOrDefault(true)

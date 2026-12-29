@@ -15,6 +15,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -203,6 +205,12 @@ fun DownloadsScreen(onBack: () -> Unit) {
                         isCloud = task.isCloud,
                         cloudRoute = task.cloudRoute,
                         cloudMessage = task.cloudMessage,
+                        onPause = {
+                            DownloadManager.pause(context, task.id)
+                        },
+                        onResume = {
+                            DownloadManager.resume(context, task.id)
+                        },
                         onCancel = {
                             DownloadManager.cancel(task.id)
                         },
@@ -248,6 +256,8 @@ private fun DownloadTaskCard(
     error: String?,
     outputPath: String?,
     outputSize: Long?,
+    onPause: () -> Unit = {},
+    onResume: () -> Unit = {},
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     isCloud: Boolean = false,
@@ -261,7 +271,8 @@ private fun DownloadTaskCard(
     val colors = MaterialTheme.colorScheme
 
     val isActive = status == DownloadStatus.RUNNING ||
-            status == DownloadStatus.QUEUED
+            status == DownloadStatus.QUEUED ||
+            status == DownloadStatus.PAUSED
 
     val routeLabel = when (cloudRoute) {
         "github" -> "GitHub"
@@ -315,7 +326,7 @@ private fun DownloadTaskCard(
 
             DownloadStatus.CANCELED -> "Download canceled"
 
-            DownloadStatus.PAUSED -> "Paused"
+            DownloadStatus.PAUSED -> "Paused • ${progress.toInt()}%"
         }
     }
 
@@ -353,6 +364,9 @@ private fun DownloadTaskCard(
 
                                 DownloadStatus.RUNNING ->
                                     Icons.Default.Download
+
+                                DownloadStatus.PAUSED ->
+                                    Icons.Default.Pause
 
                                 else ->
                                     Icons.Default.Schedule
@@ -557,7 +571,7 @@ private fun DownloadTaskCard(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TextButton(onClick = { onUploadToDrive(false) }) {
+                            TextButton(onClick = { onUploadToDrive(true) }) {
                                 Icon(
                                     Icons.Default.CloudUpload,
                                     contentDescription = null
@@ -574,7 +588,7 @@ private fun DownloadTaskCard(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TextButton(onClick = { onUploadToDrive(false) }) {
+                            TextButton(onClick = { onUploadToDrive(true) }) {
                                 Icon(
                                     Icons.Default.CloudUpload,
                                     contentDescription = null
@@ -603,6 +617,25 @@ private fun DownloadTaskCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isActive && !isCloud) {
+                        if (status == DownloadStatus.PAUSED) {
+                            TextButton(onClick = onResume) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("Resume")
+                            }
+                        } else {
+                            TextButton(onClick = onPause) {
+                                Icon(
+                                    Icons.Default.Pause,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("Pause")
+                            }
+                        }
                         TextButton(onClick = onCancel) {
                             Icon(
                                 Icons.Default.Close,

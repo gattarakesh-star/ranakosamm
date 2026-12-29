@@ -42,6 +42,7 @@ import java.net.URL
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.asCoroutineDispatcher
 
 object DownloadManager {
@@ -66,6 +67,8 @@ object DownloadManager {
     private val dbDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     private val dbScope = CoroutineScope(SupervisorJob() + dbDispatcher)
     private val lastDbWrite = ConcurrentHashMap<String, Long>()
+    private val runTokenCounter = AtomicLong(0)
+    private val runTokens = ConcurrentHashMap<String, Long>()
 
     /** Tracks multi-part (video + audio) downloads so progress is combined into one 0-100% bar. */
     private data class ProgressTracker(
@@ -229,9 +232,67 @@ object DownloadManager {
 
     fun cancel(taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
+        if (task.status == DownloadStatus.RUNNING ||
+            task.status == DownloadStatus.QUEUED ||
+            task.status == DownloadStatus.PAUSED
+        ) {
+            if (task.status == DownloadStatus.RUNNING) {
+                TanaKosamApp.instance.engine.cancel(taskId)
+            }
+            // Direct downloads keep a resumable .part file; remove it when canceled.
+            if (task.formatId?.startsWith(DIRECT_FORMAT_PREFIX) == true) {
+                runCatching {
+                    File(File(TanaKosamApp.instance.cacheDir, "direct"), "dl_${taskId}.part").delete()
+                }
+            }
+            update(taskId) {
+                it.copy(
+                    status = DownloadStatus.CANCELED,
+                    error = "Canceled",
+                    speed = "",
+                    eta = "",
+                    downloadedText = ""
+                )
+            }
+        }
+    }
+
+    /** Pauses an active or queued download, keeping partial data for Resume. */
+    fun pause(context: Context, taskId: String) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
         if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED) {
-            TanaKosamApp.instance.engine.cancel(taskId)
-            update(taskId) { it.copy(status = DownloadStatus.CANCELED, error = "Canceled") }
+            val wasRunning = task.status == DownloadStatus.RUNNING
+            update(taskId) {
+                it.copy(
+                    status = DownloadStatus.PAUSED,
+                    speed = "",
+                    eta = "",
+                    downloadedText = ""
+                )
+            }
+            progressTrackers[taskId]?.let { tracker ->
+                // Do not treat the first progress line after Resume as a new video/audio part.
+                tracker.lastPercent = -1f
+            }
+            if (wasRunning) TanaKosamApp.instance.engine.cancel(taskId)
+        }
+    }
+
+    /** Resumes a paused download from its saved progress/partial file. */
+    fun resume(context: Context, taskId: String) {
+        val task = _tasks.value.find { it.id == taskId } ?: return
+        if (task.status == DownloadStatus.PAUSED) {
+            update(taskId) {
+                it.copy(
+                    status = DownloadStatus.QUEUED,
+                    error = null,
+                    speed = "",
+                    eta = "",
+                    downloadedText = ""
+                )
+            }
+            ensureForegroundService(context)
+            scope.launch { runTask(context.applicationContext, taskId) }
         }
     }
 
@@ -248,9 +309,22 @@ object DownloadManager {
     }
 
     private suspend fun runTask(context: Context, taskId: String) {
+        val token = runTokenCounter.incrementAndGet()
+        runTokens[taskId] = token
         semaphore.withPermit {
+            // A newer resume/retry superseded this queued invocation; ignore it.
+            if (runTokens[taskId] != token) return@withPermit
             val current = _tasks.value.find { it.id == taskId } ?: return@withPermit
-            if (current.status == DownloadStatus.CANCELED) return@withPermit
+            if (current.status == DownloadStatus.CANCELED || current.status == DownloadStatus.PAUSED) {
+                return@withPermit
+            }
+            if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+                // "Upload to Google Drive" tasks are Wi-Fi-only; wait for Wi-Fi before downloading.
+                update(taskId) {
+                    it.copy(status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = "")
+                }
+                return@withPermit
+            }
             update(taskId) { it.copy(status = DownloadStatus.RUNNING, error = null) }
             ensureForegroundService(context)
 
@@ -332,8 +406,10 @@ object DownloadManager {
                 },
                 onFailure = { e ->
                     autoDriveUploadIds.remove(taskId)
-                    val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
-                    if (!canceled) {
+                    val stopped = _tasks.value.find { it.id == taskId }?.status.let {
+                        it == DownloadStatus.CANCELED || it == DownloadStatus.PAUSED
+                    }
+                    if (!stopped) {
                         update(taskId) {
                             it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
                         }
@@ -359,6 +435,7 @@ object DownloadManager {
         _tasks.update { list -> list.filter { it.id != taskId } }
         progressTrackers.remove(taskId)
         lastDbWrite.remove(taskId)
+        runTokens.remove(taskId)
         val entity = toEntity(task)
         dbScope.launch { runCatching { db.downloadDao().delete(entity) } }
     }
@@ -571,6 +648,16 @@ object DownloadManager {
 
     private fun onProgress(taskId: String, p: DownloadProgress) {
         val task = _tasks.value.find { it.id == taskId }
+        if (task?.status == DownloadStatus.CANCELED || task?.status == DownloadStatus.PAUSED) return
+        if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+            // Wi-Fi dropped during a Drive-destined download: pause instead of using mobile data.
+            progressTrackers[taskId]?.lastPercent = -1f
+            update(taskId) {
+                it.copy(status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = "")
+            }
+            TanaKosamApp.instance.engine.cancel(taskId)
+            return
+        }
         val parts = if (task != null) expectedParts(task) else 1
         val rawPct = p.percent.coerceIn(0f, 100f)
         val hasProgress = Regex("""\d+(?:\.\d+)?%""").containsMatchIn(p.line)
@@ -616,7 +703,9 @@ object DownloadManager {
         val label = if (task != null) stageLabel(task, tracker, p.line, effectivePct) else ""
         update(taskId) {
             it.copy(
-                status = if (it.status == DownloadStatus.CANCELED) it.status else DownloadStatus.RUNNING,
+                status = if (it.status == DownloadStatus.CANCELED || it.status == DownloadStatus.PAUSED) {
+                    it.status
+                } else DownloadStatus.RUNNING,
                 progress = overall,
                 // Progress summary headers carry no speed/ETA; keep the last value instead of
                 // flickering back to "Downloading" between progress lines.
@@ -699,8 +788,10 @@ object DownloadManager {
             },
             onFailure = { e ->
                 autoDriveUploadIds.remove(taskId)
-                val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
-                if (!canceled) {
+                val stopped = _tasks.value.find { it.id == taskId }?.status.let {
+                    it == DownloadStatus.CANCELED || it == DownloadStatus.PAUSED
+                }
+                if (!stopped) {
                     update(taskId) {
                         it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
                     }
@@ -741,9 +832,9 @@ object DownloadManager {
                 val baseTitle = sanitizeFileName(task.title).ifBlank { "instagram_${System.currentTimeMillis()}" }
                 val saved = mutableListOf<String>()
                 for ((index, url) in urls.withIndex()) {
-                    if (_tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED) {
-                        throw RuntimeException("Canceled")
-                    }
+                    val stateNow = _tasks.value.find { it.id == taskId }?.status
+                    if (stateNow == DownloadStatus.CANCELED) throw RuntimeException("Canceled")
+                    if (stateNow == DownloadStatus.PAUSED) throw RuntimeException("Paused")
                     val nameBase = if (urls.size > 1) "${baseTitle}_${index + 1}" else baseTitle
                     val progressBase = index * (100f / urls.size)
                     val progressSpan = 100f / urls.size
@@ -779,8 +870,10 @@ object DownloadManager {
             },
             onFailure = { e ->
                 autoDriveUploadIds.remove(taskId)
-                val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
-                if (!canceled) {
+                val stopped = _tasks.value.find { it.id == taskId }?.status.let {
+                    it == DownloadStatus.CANCELED || it == DownloadStatus.PAUSED
+                }
+                if (!stopped) {
                     update(taskId) {
                         it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
                     }
@@ -827,8 +920,10 @@ object DownloadManager {
             },
             onFailure = { e ->
                 autoDriveUploadIds.remove(taskId)
-                val canceled = _tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED
-                if (!canceled) {
+                val stopped = _tasks.value.find { it.id == taskId }?.status.let {
+                    it == DownloadStatus.CANCELED || it == DownloadStatus.PAUSED
+                }
+                if (!stopped) {
                     update(taskId) {
                         it.copy(status = DownloadStatus.FAILED, error = friendlyError(e))
                     }
@@ -843,6 +938,9 @@ object DownloadManager {
         task: DownloadTask,
         urlStr: String
     ): String {
+        val tmpDir = File(context.cacheDir, "direct").apply { mkdirs() }
+        val tmp = File(tmpDir, "dl_${taskId}.part")
+        val existing = if (tmp.exists()) tmp.length() else 0L
         var current = urlStr
         var redirects = 0
         var conn: HttpURLConnection? = null
@@ -856,6 +954,7 @@ object DownloadManager {
                 setRequestProperty("User-Agent", DIRECT_UA)
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Accept-Encoding", "identity")
+                if (existing > 0L) setRequestProperty("Range", "bytes=$existing-")
             }
             val code = c.responseCode
             if (code in 300..399) {
@@ -866,6 +965,11 @@ object DownloadManager {
                 redirects++
                 continue
             }
+            if (code == 416) {
+                c.disconnect()
+                runCatching { tmp.delete() }
+                throw RuntimeException("Download part expired. Tap Retry to restart.")
+            }
             if (code !in 200..299) {
                 c.disconnect()
                 throw RuntimeException("HTTP Error $code")
@@ -875,11 +979,16 @@ object DownloadManager {
         }
         val c = conn ?: throw RuntimeException("Too many redirects")
         try {
-            val total = c.contentLengthLong.takeIf { it > 0 } ?: -1L
+            val servedPartial = c.responseCode == 206 && existing > 0L
+            val offset = if (servedPartial) existing else 0L
+            val total = when {
+                servedPartial -> parseContentRangeTotal(c.getHeaderField("Content-Range"))
+                    ?: c.contentLengthLong.takeIf { it > 0L }?.let { it + offset }
+                    ?: -1L
+                else -> c.contentLengthLong.takeIf { it > 0L } ?: -1L
+            }
             val outDir = getOutputDir(context, task.isAudioOnly)
             if (!outDir.exists()) outDir.mkdirs()
-            val tmpDir = File(context.cacheDir, "direct").apply { mkdirs() }
-            val tmp = File(tmpDir, "dl_${taskId}_${System.nanoTime()}.part")
             val ext = DirectLinkSupport.resolveExtension(
                 c.contentType,
                 c.getHeaderField("Content-Disposition"),
@@ -887,17 +996,25 @@ object DownloadManager {
                 if (task.isAudioOnly) "mp3" else "mp4"
             )
             val nameBase = sanitizeFileName(task.title).ifBlank { "download_${System.currentTimeMillis()}" }
-            val startedAt = System.currentTimeMillis()
+            val sessionStarted = System.currentTimeMillis()
             try {
                 c.inputStream.use { input ->
-                    FileOutputStream(tmp).use { out ->
+                    FileOutputStream(tmp, offset > 0L).use { out ->
                         val buf = ByteArray(64 * 1024)
-                        var done = 0L
-                        var lastBytes = 0L
-                        var lastTime = 0L
+                        var done = offset
+                        var lastBytes = offset
+                        var lastTime = sessionStarted
                         while (true) {
-                            if (_tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED) {
-                                throw RuntimeException("Canceled")
+                            val stateNow = _tasks.value.find { it.id == taskId }?.status
+                            if (stateNow == DownloadStatus.CANCELED) throw RuntimeException("Canceled")
+                            if (stateNow == DownloadStatus.PAUSED) throw RuntimeException("Paused")
+                            if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+                                update(taskId) { t ->
+                                    if (t.status == DownloadStatus.RUNNING) {
+                                        t.copy(status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = "")
+                                    } else t
+                                }
+                                throw RuntimeException("Paused")
                             }
                             val n = input.read(buf)
                             if (n <= 0) break
@@ -906,9 +1023,9 @@ object DownloadManager {
                             val now = System.currentTimeMillis()
                             val isFinalChunk = total > 0L && done >= total
                             if (now - lastTime >= 150L || isFinalChunk) {
-                                val elapsed = (now - startedAt).coerceAtLeast(1L)
-                                val avgBps = done * 1000.0 / elapsed
-                                val instBps = if (lastTime > 0L && now > lastTime) {
+                                val elapsed = (now - sessionStarted).coerceAtLeast(1L)
+                                val avgBps = (done - offset) * 1000.0 / elapsed
+                                val instBps = if (now > lastTime) {
                                     (done - lastBytes) * 1000.0 / (now - lastTime)
                                 } else avgBps
                                 val speedBps = if (instBps > 0) instBps else avgBps
@@ -921,7 +1038,7 @@ object DownloadManager {
                                 lastBytes = done
                                 lastTime = now
                                 update(taskId) { t ->
-                                    if (t.status == DownloadStatus.CANCELED) t
+                                    if (t.status == DownloadStatus.CANCELED || t.status == DownloadStatus.PAUSED) t
                                     else t.copy(
                                         status = DownloadStatus.RUNNING,
                                         progress = if (total > 0L) pct else t.progress,
@@ -937,8 +1054,15 @@ object DownloadManager {
                     }
                 }
             } catch (e: Exception) {
-                runCatching { tmp.delete() }
+                val stateNow = _tasks.value.find { it.id == taskId }?.status
+                // Keep the partial file when paused so Resume can continue with a Range request.
+                if (stateNow != DownloadStatus.PAUSED) runCatching { tmp.delete() }
                 throw e
+            }
+            val stateNow = _tasks.value.find { it.id == taskId }?.status
+            if (stateNow == DownloadStatus.PAUSED) throw RuntimeException("Paused")
+            if (total > 0L && tmp.length() < total) {
+                throw RuntimeException("Download incomplete. Tap Resume to continue.")
             }
             val staged = uniqueFile(outDir, "$nameBase.$ext")
             if (!tmp.renameTo(staged)) {
@@ -950,6 +1074,9 @@ object DownloadManager {
             c.disconnect()
         }
     }
+
+    private fun parseContentRangeTotal(header: String?): Long? =
+        header?.substringAfterLast('/')?.trim()?.toLongOrNull()?.takeIf { it > 0L }
 
     private fun formatBytesShort(bytes: Long): String = when {
         bytes >= 1024L * 1024 * 1024 -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
@@ -1015,8 +1142,16 @@ object DownloadManager {
                         var lastTime = 0L
                         var lastBytes = 0L
                         while (true) {
-                            if (_tasks.value.find { it.id == taskId }?.status == DownloadStatus.CANCELED) {
-                                throw RuntimeException("Canceled")
+                            val stateNow = _tasks.value.find { it.id == taskId }?.status
+                            if (stateNow == DownloadStatus.CANCELED) throw RuntimeException("Canceled")
+                            if (stateNow == DownloadStatus.PAUSED) throw RuntimeException("Paused")
+                            if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+                                update(taskId) { t ->
+                                    if (t.status == DownloadStatus.RUNNING) {
+                                        t.copy(status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = "")
+                                    } else t
+                                }
+                                throw RuntimeException("Paused")
                             }
                             val n = input.read(buf)
                             if (n <= 0) break
@@ -1035,7 +1170,7 @@ object DownloadManager {
                                     (progressBase + (pct / 100f) * progressSpan).coerceIn(0f, 100f)
                                 } else progressBase
                                 update(taskId) { t ->
-                                    if (t.status == DownloadStatus.CANCELED) t
+                                    if (t.status == DownloadStatus.CANCELED || t.status == DownloadStatus.PAUSED) t
                                     else t.copy(
                                         status = DownloadStatus.RUNNING,
                                         progress = overall,

@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -124,6 +125,7 @@ fun DetailsScreen(
     var category by remember(url) { mutableStateOf<FormatCategory?>(null) }
     var categoryExpanded by remember { mutableStateOf(false) }
     var pendingDriveUpload by remember { mutableStateOf<DriveUploadRequest?>(null) }
+    var wifiBlockedRequest by remember { mutableStateOf<DriveUploadRequest?>(null) }
 
     LaunchedEffect(url) {
         vm.load(url)
@@ -162,11 +164,22 @@ fun DetailsScreen(
         val req = pendingDriveUpload
         if (req != null && driveAuth is DriveAuthState.Success) {
             pendingDriveUpload = null
-            enqueueRequest(req, uploadToDrive = true)
+            if (DriveManager.isOnUnmeteredNetwork()) {
+                enqueueRequest(req, uploadToDrive = true)
+            } else {
+                wifiBlockedRequest = req
+            }
         }
     }
 
     fun startDriveUpload(req: DriveUploadRequest) {
+        // "Upload to Google Drive" downloads the video and then uploads it. Keep that whole
+        // flow Wi-Fi-only so tapping it never spends the user's mobile data. A video already
+        // downloaded with "Download now" can still be uploaded manually from Downloads.
+        if (!DriveManager.isOnUnmeteredNetwork()) {
+            wifiBlockedRequest = req
+            return
+        }
         if (DriveManager.hasConfig()) {
             enqueueRequest(req, uploadToDrive = true)
         } else {
@@ -925,6 +938,32 @@ fun DetailsScreen(
 
     if (pendingDriveUpload != null) {
         DriveConnectDialog(onCancel = { pendingDriveUpload = null })
+    }
+
+    wifiBlockedRequest?.let { req ->
+        AlertDialog(
+            onDismissRequest = { wifiBlockedRequest = null },
+            title = { Text("Connect to Wi-Fi for Google Drive") },
+            text = {
+                Text(
+                    "Upload to Google Drive downloads the video and uploads it, so it is Wi-Fi only and won't use your mobile data.\n\n" +
+                        "Connect to Wi-Fi and try again, or download the video locally with Download now and upload it later from Downloads."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    wifiBlockedRequest = null
+                    enqueueRequest(req, uploadToDrive = false)
+                }) {
+                    Text("Download locally")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { wifiBlockedRequest = null }) {
+                    Text("OK")
+                }
+            }
+        )
     }
 }
 

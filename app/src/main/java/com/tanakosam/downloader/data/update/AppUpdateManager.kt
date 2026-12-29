@@ -26,8 +26,47 @@ data class AppUpdateInfo(
     val releaseUrl: String?
 )
 
+enum class UpdateDownloadOutcome { COMPLETED, PAUSED, CANCELED }
+
+data class UpdateDownloadResult(
+    val outcome: UpdateDownloadOutcome,
+    val file: File? = null
+)
+
+/** Pause/cancel control shared between the update dialog and the blocking download loop. */
+class UpdateDownloadControl {
+    @Volatile var paused: Boolean = false
+        private set
+    @Volatile var canceled: Boolean = false
+        private set
+    @Volatile var connection: HttpURLConnection? = null
+
+    fun reset() {
+        paused = false
+        canceled = false
+        connection = null
+    }
+
+    fun requestPause() {
+        if (!canceled) {
+            paused = true
+            runCatching { connection?.disconnect() }
+        }
+    }
+
+    fun clearPause() {
+        paused = false
+    }
+
+    fun requestCancel() {
+        canceled = true
+        paused = false
+        runCatching { connection?.disconnect() }
+    }
+}
+
 /**
- * Checks GitHub Releases (https://github.com/gattarakesh-star/ranakosamm/releases) for a newer
+ * Checks GitHub Releases (https://github.com/gattarakesh-star/tanakosamm/releases) for a newer
  * Tana Kosam APK, downloads it with progress, verifies that it carries the same package name,
  * a higher versionCode and the same signing certificate as the installed app, then opens
  * Android's install prompt via FileProvider.
@@ -106,20 +145,34 @@ class AppUpdateManager(private val context: Context) {
 
     /**
      * Downloads the release APK to cacheDir/app-updates, reporting (downloadedBytes, totalBytes)
-     * so the dialog can show both percentage and MB progress. totalBytes is -1 if unknown.
+     * so the dialog can show both percentage and MB progress. Supports pause/resume (via
+     * [UpdateDownloadControl] and a resumable .part file) and cancel (deletes the .part).
+     * totalBytes is -1 if unknown.
      */
     fun downloadApk(
         url: String,
         versionName: String,
-        expectedSizeBytes: Long? = null,
+        expectedSizeBytes: Long?,
+        control: UpdateDownloadControl,
         onProgress: (downloaded: Long, total: Long) -> Unit
-    ): Result<File> = runCatching {
+    ): Result<UpdateDownloadResult> = runCatching {
         updatesDir.mkdirs()
-        updatesDir.listFiles()?.forEach { if (it.isFile) it.delete() }
         val safeVersion = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val dest = File(updatesDir, "TanaKosam-$safeVersion.apk")
         val tmp = File(updatesDir, "TanaKosam-$safeVersion.apk.part")
 
+        // Remove files from older versions, but keep this version's .part so Resume works.
+        updatesDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name != tmp.name && f.name != dest.name) {
+                runCatching { f.delete() }
+            }
+        }
+        if (control.canceled) {
+            runCatching { tmp.delete() }
+            return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.CANCELED)
+        }
+
+        val existing = if (tmp.exists()) tmp.length() else 0L
         var current = url
         var redirects = 0
         var conn: HttpURLConnection? = null
@@ -131,6 +184,7 @@ class AppUpdateManager(private val context: Context) {
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "TanaKosam/${BuildConfig.VERSION_NAME}")
                 setRequestProperty("Accept", "application/octet-stream")
+                if (existing > 0L) setRequestProperty("Range", "bytes=$existing-")
             }
             val code = c.responseCode
             if (code in 300..399) {
@@ -142,6 +196,11 @@ class AppUpdateManager(private val context: Context) {
                 current = URL(URL(current), location).toString()
                 continue
             }
+            if (code == 416) {
+                c.disconnect()
+                runCatching { tmp.delete() }
+                throw RuntimeException("Update download expired; tap Update now to restart")
+            }
             if (code !in 200..299) {
                 c.disconnect()
                 throw RuntimeException("Download failed (HTTP $code)")
@@ -150,38 +209,73 @@ class AppUpdateManager(private val context: Context) {
             break
         }
         val c = conn ?: throw RuntimeException("Download failed")
+        control.connection = c
+        var completed = false
         try {
+            val servedPartial = c.responseCode == 206 && existing > 0L
+            val offset = if (servedPartial) existing else 0L
             val headerTotal = c.contentLengthLong
             val total = when {
+                servedPartial -> parseContentRangeTotal(c.getHeaderField("Content-Range"))
+                    ?: headerTotal.takeIf { it > 0L }?.let { it + offset }
+                    ?: expectedSizeBytes?.takeIf { it > 0L }
+                    ?: -1L
                 headerTotal > 0L -> headerTotal
                 expectedSizeBytes != null && expectedSizeBytes > 0L -> expectedSizeBytes
                 else -> -1L
             }
-            onProgress(0L, total)
-            c.inputStream.use { input ->
-                FileOutputStream(tmp).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var done = 0L
-                    var lastEmit = 0L
-                    var lastPct = -1
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        done += n
-                        val now = System.currentTimeMillis()
-                        val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else -1
-                        if (pct != lastPct || now - lastEmit >= 120L) {
-                            lastPct = pct
-                            lastEmit = now
-                            onProgress(done, total)
+            onProgress(offset, total)
+            try {
+                c.inputStream.use { input ->
+                    FileOutputStream(tmp, offset > 0L).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = offset
+                        var lastEmit = 0L
+                        var lastPct = -1
+                        while (true) {
+                            if (control.canceled) {
+                                runCatching { tmp.delete() }
+                                return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.CANCELED)
+                            }
+                            if (control.paused) {
+                                return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.PAUSED)
+                            }
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val now = System.currentTimeMillis()
+                            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else -1
+                            if (pct != lastPct || now - lastEmit >= 120L) {
+                                lastPct = pct
+                                lastEmit = now
+                                onProgress(done, total)
+                            }
                         }
+                        onProgress(done, if (total > 0L) total else done)
+                        completed = true
                     }
-                    onProgress(done, if (total > 0L) total else done)
                 }
+            } catch (e: Exception) {
+                if (control.canceled) {
+                    runCatching { tmp.delete() }
+                    return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.CANCELED)
+                }
+                if (control.paused) {
+                    return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.PAUSED)
+                }
+                throw e
             }
         } finally {
+            if (control.connection === c) control.connection = null
             c.disconnect()
+        }
+        if (!completed) {
+            if (control.canceled) {
+                runCatching { tmp.delete() }
+                return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.CANCELED)
+            }
+            return@runCatching UpdateDownloadResult(UpdateDownloadOutcome.PAUSED)
         }
         if (tmp.length() < 1_000_000L) {
             tmp.delete()
@@ -192,7 +286,16 @@ class AppUpdateManager(private val context: Context) {
             tmp.copyTo(dest, overwrite = true)
             tmp.delete()
         }
-        dest
+        UpdateDownloadResult(UpdateDownloadOutcome.COMPLETED, dest)
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? =
+        header?.substringAfterLast('/')?.trim()?.toLongOrNull()?.takeIf { it > 0L }
+
+    /** Deletes a paused/partial update download (used when canceling from the dialog). */
+    fun discardPartialUpdate(versionName: String) {
+        val safeVersion = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        runCatching { File(updatesDir, "TanaKosam-$safeVersion.apk.part").delete() }
     }
 
     /**
@@ -327,7 +430,7 @@ class AppUpdateManager(private val context: Context) {
     companion object {
         private const val TAG = "AppUpdateManager"
         private const val RELEASES_LATEST_API =
-            "https://api.github.com/repos/gattarakesh-star/ranakosamm/releases/latest"
+            "https://api.github.com/repos/gattarakesh-star/tanakosamm/releases/latest"
         private const val PREFS_NAME = "app_update_prefs"
         private const val KEY_LAST_CHECK = "last_auto_check_ms"
         private const val KEY_DISMISSED_VERSION = "dismissed_version"

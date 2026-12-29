@@ -567,7 +567,7 @@ fun SettingsScreen(
                             fontSize = 13.sp
                         )
                         Text(
-                            "Show a confirmation before Google Drive uploads start over mobile data",
+                            "Ask before a download-and-upload task starts uploading over mobile data. Manual uploads from Downloads still work on mobile data.",
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             color = colors.onSurfaceVariant
