@@ -13,7 +13,6 @@ jobs:
         include:
           - name: diag_a
           - name: diag_b
-          - name: diag_c
     steps:
       - name: Install tools
         run: |
@@ -51,7 +50,7 @@ jobs:
             timeout 55 yt-dlp -4 --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" -f "137+140-drc/bestvideo*+bestaudio/best" --no-playlist -g "$URL" > /tmp/g.out 2> /tmp/g.err
             grc=$?
             echo "G_EXIT=$grc lines=$(wc -l < /tmp/g.out)"
-            grep -E "playability status|ERROR|HTTP Error" /tmp/g.err | cut -c1-160 | tail -3
+            grep -E "playability status|ERROR|HTTP Error" /tmp/g.err | cut -c1-140 | tail -3
             if [ "$grc" = "0" ] && grep -q '^https://' /tmp/g.out; then GOT=1; break; fi
             timeout 15 sudo warp-cli --accept-tos disconnect >/dev/null 2>&1
             sleep 1
@@ -61,27 +60,34 @@ jobs:
           if [ "$GOT" != "1" ]; then echo "NO_URLS"; exit 0; fi
           grep '^https://' /tmp/g.out > /tmp/urls.txt
           U=$(head -1 /tmp/urls.txt)
-          U2=$(sed -n '2p' /tmp/urls.txt)
-          python3 - "$U" "$U2" <<'PY'
-          import sys, urllib.parse
-          for name, u in [('V', sys.argv[1]), ('A', sys.argv[2] if len(sys.argv)>2 else '')]:
-              if not u: continue
-              p=urllib.parse.urlparse(u); q=urllib.parse.parse_qs(p.query)
-              print(name, p.netloc, 'itag='+str(q.get('itag')), 'ip='+str(q.get('ip')), 'len='+str(len(u)))
+          echo "----- YT-DLP DIRECT MEDIA URL (full traffic)"
+          timeout 25 yt-dlp -4 --print-traffic -f 137 -o "/tmp/direct.%(ext)s" "$U" > /tmp/d.log 2>&1
+          echo "DIRECT_EXIT=$?"
+          sed -n '/^send:/,/^reply:/p' /tmp/d.log | head -30
+          echo "----- CURL VERBOSE (first request)"
+          curl -4 -sS -v --max-time 15 -r 0-2000 -o /dev/null "$U" 2>&1 | grep -E '^[><]' | head -30
+          UA=$(grep -i '^User-Agent:' /tmp/d.log | head -1 | sed 's/^[Uu]ser-[Aa]gent: *//' | tr -d '\r')
+          echo "UA=[$UA]"
+          echo "----- CURL VARIANTS"
+          curl -4 -sS --max-time 15 -o /dev/null -w 'default_r0-2000=%{http_code}\n' -r 0-2000 "$U"
+          curl -4 -sS --max-time 15 -o /dev/null -w 'default_r0-=%{http_code}\n' -r 0- "$U"
+          curl -4 -sS --max-time 15 -o /dev/null -w 'ua_r0-2000=%{http_code}\n' -A "$UA" -r 0-2000 "$U"
+          curl -4 -sS --max-time 15 -o /dev/null -w 'ua_r0-=%{http_code}\n' -A "$UA" -r 0- "$U"
+          curl -4 -sS --max-time 15 -o /dev/null -w 'ua_identity_r0-=%{http_code}\n' -A "$UA" -H 'Accept-Encoding: identity' -r 0- "$U"
+          python3 - "$U" <<'PY'
+                    import sys, urllib.request
+                    u=sys.argv[1]
+                    for rng in ['bytes=0-2000','bytes=0-']:
+                        req=urllib.request.Request(u, headers={'Range':rng,'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'})
+                        try:
+                            with urllib.request.urlopen(req, timeout=15) as r:
+                                print('py', rng, r.status, r.headers.get('Content-Length'))
+                        except Exception as e:
+                            print('py', rng, 'ERR', e)
           PY
-          echo "EGRESS4: $(trace4)"
-          echo "----- CURL -L loop"
-          for n in 1 2 3 4 5; do
-            curl -4 -sS -L --max-time 20 -r 0-2000 -o /tmp/b -w "n=$n code=%{http_code} redir=%{num_redirects} remote=%{remote_ip} size=%{size_download} eff=%{url_effective}\n" "$U" | cut -c1-260
-          done
-          echo "----- CURL audio"
-          curl -4 -sS -L --max-time 20 -r 0-2000 -o /tmp/b -w "code=%{http_code} redir=%{num_redirects} remote=%{remote_ip} size=%{size_download}\n" "$U2"
-          echo "----- yt-dlp direct media URL"
-          timeout 30 yt-dlp -4 -v --print-traffic -f 137 -o "/tmp/direct.%(ext)s" "$U" > /tmp/d.log 2>&1
-          echo "DIRECT_EXIT=$? size=$(ls -l /tmp/direct.* 2>/dev/null | awk '{print $5}' | head -1)"
-          grep -E "ERROR|HTTP Error|HTTP/1.1|HTTP/2|:status|403|Location|Destination|100% of" /tmp/d.log | cut -c1-220 | tail -25
-          echo "----- yt-dlp video+audio from youtube"
-          timeout 80 yt-dlp -4 -v --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/out.%(ext)s" "$URL" > /tmp/y.log 2>&1
-          echo "FULL_EXIT=$? size=$(ls -l /tmp/out.* 2>/dev/null | awk '{print $5}' | head -1)"
-          grep -E "ERROR|HTTP Error|Downloading [0-9]+ format|Destination|100% of|Merger|Invoking" /tmp/y.log | cut -c1-200 | tail -12
+          echo "----- YT-DLP FULL WITH CURL DOWNLOADER"
+          timeout 160 yt-dlp -4 -v --js-runtimes deno --extractor-args "youtube:player_client=tv_simply" --downloader curl --downloader-args "curl:-4" -f "137+140-drc/bestvideo*+bestaudio/best" --merge-output-format mp4 --no-playlist --no-mtime -o "/tmp/out.%(ext)s" "$URL" > /tmp/y.log 2>&1
+          echo "CURLDL_EXIT=$?"
+          ls -lh /tmp/out.* /tmp/out*.part 2>/dev/null
+          grep -E "Downloading [0-9]+ format|Destination|100% of|Merger|ERROR|HTTP Error|Invoking" /tmp/y.log | cut -c1-200 | tail -15
           exit 0
