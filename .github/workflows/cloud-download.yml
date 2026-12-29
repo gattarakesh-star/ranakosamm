@@ -77,6 +77,52 @@ jobs:
           yt-dlp --version
           deno --version | head -1
           rclone version | head -1
+          # PO token provider (helps YouTube accept the runner's requests; optional fallback).
+          if docker run -d --name bgutil-provider --init \
+            -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider:latest; then
+            ok=""
+            for i in 1 2 3 4 5 6 7 8; do
+              sleep 2
+              if curl -fsS --max-time 5 http://127.0.0.1:4416/ping; then ok=1; break; fi
+            done
+            echo
+            if [ -n "$ok" ]; then
+              mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
+              curl -fsSL -o /tmp/bgutil.zip \
+                "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
+              unzip -oq /tmp/bgutil.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
+            else
+              echo "bgutil provider did not start; continuing without PO tokens"
+            fi
+          else
+            echo "bgutil provider container failed; continuing without PO tokens"
+          fi
+
+      - name: Start Cloudflare WARP egress
+        run: |
+          set -uo pipefail
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp || true
+          if ! command -v warp-cli >/dev/null 2>&1; then
+            echo "cloudflare-warp package unavailable; continuing on the runner IP"
+            exit 0
+          fi
+          for i in 1 2 3; do
+            sudo warp-cli --accept-tos registration new && break || sleep 3
+          done
+          for i in 1 2 3; do
+            sudo warp-cli --accept-tos connect && break || sleep 3
+          done
+          for i in 1 2 3 4 5 6 7 8; do
+            sleep 2
+            if curl -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -q '^warp=on'; then
+              echo "WARP connected"
+              break
+            fi
+          done
+          curl -sS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|warp|loc)=' || true
 
       - name: Download and upload to Google Drive
         env:

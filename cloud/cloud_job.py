@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
@@ -192,6 +193,12 @@ def run_ytdlp(job, tmp_dir, reporter):
     ]
     if shutil.which("deno"):
         cmd += ["--js-runtimes", "deno"]
+    # GitHub runner IPs are often flagged by YouTube. The workflow routes traffic through
+    # Cloudflare WARP and starts a PO token provider; force clients that work with both.
+    host = (urllib.parse.urlparse(str(job.get("url") or "")).hostname or "").lower()
+    is_youtube = host == "youtu.be" or host.endswith(".youtube.com") or host.endswith(".youtube-nocookie.com")
+    if is_youtube and not any(str(a).startswith("youtube:") for a in args):
+        cmd += ["--extractor-args", "youtube:player_client=web,mweb,tv,web_safari"]
     cookies = os.environ.get("COOKIES_FILE") or (job.get("cookies_file") or "")
     if cookies and os.path.exists(cookies):
         cmd += ["--cookies", cookies]

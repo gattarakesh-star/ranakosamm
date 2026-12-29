@@ -96,11 +96,24 @@ async function progressKeyFor(env, jobId) {
   return bytesToHex(mac);
 }
 
-async function putProgress(env, jobId, entry) {
-  if (!env.PROGRESS) return;
+function progressStub(env, jobId) {
+  if (!env.PROGRESS_DO) return null;
   try {
-    await env.PROGRESS.put(`progress:${jobId}`, JSON.stringify(entry), {
-      expirationTtl: 86400,
+    const id = env.PROGRESS_DO.idFromName(`job:${jobId}`);
+    return env.PROGRESS_DO.get(id);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function putProgress(env, jobId, entry) {
+  const stub = progressStub(env, jobId);
+  if (!stub) return;
+  try {
+    await stub.fetch("https://progress.internal/put", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(entry),
     });
   } catch (e) {
     // Live progress is best-effort; the GitHub run status still drives completion.
@@ -108,11 +121,12 @@ async function putProgress(env, jobId, entry) {
 }
 
 async function getProgress(env, jobId) {
-  if (!env.PROGRESS) return null;
+  const stub = progressStub(env, jobId);
+  if (!stub) return null;
   try {
-    const raw = await env.PROGRESS.get(`progress:${jobId}`);
-    if (!raw) return null;
-    const obj = JSON.parse(raw);
+    const res = await stub.fetch("https://progress.internal/get");
+    if (!res.ok) return null;
+    const obj = await res.json();
     return obj && typeof obj === "object" ? obj : null;
   } catch (e) {
     return null;
@@ -513,7 +527,7 @@ async function handleStatus(jobId, env) {
 async function handleProgress(request, env, jobId) {
   const parsed = parseJobId(jobId);
   if (!parsed) return jsonResponse({ error: "job not found" }, 404);
-  if (!env.PROGRESS) return jsonResponse({ error: "progress store not configured" }, 503);
+  if (!env.PROGRESS_DO) return jsonResponse({ error: "progress store not configured" }, 503);
   let raw;
   try {
     raw = await request.text();
@@ -556,7 +570,7 @@ export default {
           ok: true,
           github: Boolean(env.GITHUB_TOKEN),
           service: "cloudflare",
-          progress: Boolean(env.PROGRESS),
+          progress: Boolean(env.PROGRESS_DO),
           max_bytes: Number(MAX_CLOUD_BYTES),
         });
       }
@@ -582,3 +596,47 @@ export default {
     }
   },
 };
+
+/**
+ * One Durable Object instance per cloud job, keyed by job id. Strong consistency means the
+ * app sees progress callbacks from the GitHub runner immediately (KV was eventually consistent
+ * and cross-colo reads often missed fresh updates). State expires after 24 h of inactivity.
+ */
+export class ProgressStore {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/put") {
+      let entry;
+      try {
+        entry = await request.json();
+      } catch (e) {
+        return new Response("invalid JSON", { status: 400 });
+      }
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return new Response("invalid progress", { status: 400 });
+      }
+      await this.state.storage.put("state", entry);
+      try {
+        await this.state.storage.setAlarm(Date.now() + 24 * 60 * 60 * 1000);
+      } catch (e) {
+        // Alarms are optional cleanup; the job still works without them.
+      }
+      return Response.json({ ok: true });
+    }
+    if (request.method === "GET" && url.pathname === "/get") {
+      const value = await this.state.storage.get("state");
+      if (!value) return new Response("null", { status: 404, headers: { "Content-Type": "application/json" } });
+      return Response.json(value);
+    }
+    return new Response("not found", { status: 404 });
+  }
+
+  async alarm() {
+    await this.state.storage.deleteAll();
+  }
+}

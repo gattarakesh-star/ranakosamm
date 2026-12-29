@@ -238,9 +238,17 @@ The app now uses `cloud/cloudflare-worker.js` on Cloudflare Workers instead of a
 
 - Worker URL: `https://tanakosam-cloud.gattarakesh.workers.dev` (baked into the APK from gitignored `local.properties`).
 - Worker secrets: `GITHUB_TOKEN` (fine-grained Actions:write PAT) and `WORKER_API_KEY` (invite key).
-- Flow: app POSTs `/api/jobs` -> Worker encrypts Drive token + OAuth client fields -> triggers the
-  GitHub Actions workflow -> app polls `/api/jobs/<id>` -> GitHub runner downloads and uploads to
+- Worker binding `PROGRESS_DO` (Durable Object `ProgressStore`, SQLite backend, one instance per job)
+  stores live progress posted by the runner to `POST /api/jobs/<id>/progress` (HMAC auth) so the
+  app sees updates immediately. Deploy metadata needs
+  `"migrations": {"new_tag": "v1", "new_sqlite_classes": ["ProgressStore"]}` and a
+  `durable_object_namespace` binding.
+- Flow: app POSTs `/api/jobs` -> Worker encrypts Drive token + OAuth client fields + quality,
+  audio flag and cookies -> triggers the GitHub Actions workflow -> app polls `/api/jobs/<id>` ->
+  GitHub runner downloads (Cloudflare WARP egress + bgutil PO token provider + Deno) and uploads to
   the user's Google Drive.
+- Video files are named `"<original title> <height>p.<ext>"`; audio files are named
+  `"<original title>.<mp3|m4a|opus|...>"` on both local and cloud downloads.
 - Files over 10 GB are not sent to GitHub cloud; the app warns and downloads locally using the
   user's own internet.
 - Direct media URLs (photos, direct audio/video links) are downloaded on the runner with a plain
