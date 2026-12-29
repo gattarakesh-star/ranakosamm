@@ -1,0 +1,63 @@
+name: Test yt-dlp cloud bypass
+
+on:
+  workflow_dispatch:
+
+jobs:
+  warp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install WARP
+        run: |
+          set -x
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          sudo warp-cli --accept-tos registration new || true
+          sudo warp-cli --accept-tos connect || true
+          sleep 10
+          curl -sS --max-time 20 https://www.cloudflare.com/cdn-cgi/trace || true
+          sudo warp-cli --accept-tos status || true
+      - name: Install yt-dlp and test
+        run: |
+          set -x
+          curl -fsSL -o /tmp/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+          chmod +x /tmp/yt-dlp
+          curl -fsSL https://deno.land/install.sh | sh
+          export PATH="$HOME/.deno/bin:$PATH"
+          /tmp/yt-dlp -v --js-runtimes deno -f "best[height<=360]/best" --no-playlist -o "/tmp/warp-%(id)s.%(ext)s" "https://www.youtube.com/watch?v=jNQXAC9IVRw" 2>&1 | tail -100
+          ls -lh /tmp/warp-* || true
+
+  bgutil:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install yt-dlp + bgutil provider
+        run: |
+          set -x
+          mkdir -p "$HOME/.local/bin" "$HOME/.config/yt-dlp/plugins/bgutil"
+          curl -fsSL -o "$HOME/.local/bin/yt-dlp" "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+          chmod +x "$HOME/.local/bin/yt-dlp"
+          curl -fsSL https://deno.land/install.sh | sh
+          curl -fsSL -o /tmp/bg.zip "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
+          unzip -o /tmp/bg.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
+          ls -R "$HOME/.config/yt-dlp/plugins/bgutil" | head -30
+          git clone --single-branch --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-src"
+          cd "$HOME/bgutil-src/server"
+          npm ci
+          npx tsc
+      - name: Run provider and test yt-dlp
+        run: |
+          set -x
+          export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
+          cd "$HOME/bgutil-src/server"
+          nohup node build/main.js > "$HOME/bgutil.log" 2>&1 &
+          sleep 3
+          cat "$HOME/bgutil.log" || true
+          yt-dlp -v --js-runtimes deno -f "best[height<=360]/best" --no-playlist -o "/tmp/bg-%(id)s.%(ext)s" "https://www.youtube.com/watch?v=jNQXAC9IVRw" 2>&1 | tail -120
+          ls -lh /tmp/bg-* || true
