@@ -166,14 +166,91 @@ def unique_path(path):
         i += 1
 
 
+def is_bot_check(text):
+    low = str(text or "").lower()
+    return (
+        "not a bot" in low
+        or "sign in to confirm" in low
+        or "cookies for the authentication" in low
+        or "http error 429" in low
+        or "too many requests" in low
+    )
+
+
+def warp_cli_path():
+    path = shutil.which("warp-cli")
+    if path:
+        return path
+    for candidate in ("/usr/bin/warp-cli", "/usr/local/bin/warp-cli"):
+        if os.path.exists(candidate):
+            return candidate
+    return ""
+
+
+def rotate_warp():
+    """Reconnects Cloudflare WARP to get a fresh egress IP (GitHub runner has passwordless sudo)."""
+    warp = warp_cli_path()
+    if not warp:
+        return False
+    log("rotating Cloudflare WARP egress IP")
+    for action in ("disconnect", "connect"):
+        try:
+            res = subprocess.run(
+                ["sudo", "-n", warp, "--accept-tos", action],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                log("warp-cli %s failed: %s" % (action, (res.stderr or "").strip()[:200]))
+                return False
+        except Exception as e:
+            log("warp-cli %s error: %s" % (action, e))
+            return False
+        time.sleep(1.5)
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        time.sleep(2)
+        try:
+            with urllib.request.urlopen(
+                "https://www.cloudflare.com/cdn-cgi/trace", timeout=8
+            ) as resp:
+                if b"warp=on" in resp.read(4096):
+                    return True
+        except Exception:
+            pass
+    return False
+
+
+def clear_dir(path):
+    try:
+        for name in os.listdir(path):
+            p = os.path.join(path, name)
+            if os.path.isfile(p) or os.path.islink(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def run_ytdlp(job, tmp_dir, reporter):
     ytdlp = os.environ.get("YTDLP_BIN", "yt-dlp")
     args = list(job.get("format_args") or [])
     audio_only = bool(job.get("is_audio_only")) or ("-x" in args) or ("--audio-format" in args)
     title = sanitize_name(job.get("title"), "audio" if audio_only else "video")
     label_quality = sanitize_quality(job.get("quality"))
-    stem = title if (audio_only or not label_quality) else "%s %s" % (title, label_quality)
-    out_template = os.path.join(tmp_dir, stem + ".%(ext)s")
+    initial_stem = title if (audio_only or not label_quality) else "%s %s" % (title, label_quality)
+    out_template = os.path.join(tmp_dir, initial_stem + ".%(ext)s")
+
+    host = (urllib.parse.urlparse(str(job.get("url") or "")).hostname or "").lower()
+    is_youtube = (
+        host == "youtu.be"
+        or host.endswith(".youtube.com")
+        or host.endswith(".youtube-nocookie.com")
+    )
 
     cmd = [ytdlp]
     cmd += args
@@ -189,92 +266,120 @@ def run_ytdlp(job, tmp_dir, reporter):
         "--fragment-retries", "10",
         "--print", "after_move:filepath",
         "--print", "after_move:__HEIGHT__%(height)s",
+        "--verbose",
         "-o", out_template,
     ]
     if shutil.which("deno"):
         cmd += ["--js-runtimes", "deno"]
     # GitHub runner IPs are often flagged by YouTube. The workflow routes traffic through
-    # Cloudflare WARP and starts a PO token provider; force clients that work with both.
-    host = (urllib.parse.urlparse(str(job.get("url") or "")).hostname or "").lower()
-    is_youtube = host == "youtu.be" or host.endswith(".youtube.com") or host.endswith(".youtube-nocookie.com")
-    if is_youtube and not any(str(a).startswith("youtube:") for a in args):
-        cmd += ["--extractor-args", "youtube:player_client=web,mweb,tv,web_safari"]
+    # Cloudflare WARP and starts a PO token provider; force IPv4 and clients that work with both.
+    if is_youtube:
+        if "-4" not in args and "--force-ipv4" not in args:
+            cmd += ["-4"]
+        if not any("youtube:" in str(a) for a in args):
+            cmd += ["--extractor-args", "youtube:player_client=web,mweb,tv,web_safari"]
     cookies = os.environ.get("COOKIES_FILE") or (job.get("cookies_file") or "")
     if cookies and os.path.exists(cookies):
         cmd += ["--cookies", cookies]
     cmd.append(job["url"])
-    log("running yt-dlp: %s" % " ".join(cmd[:-1] + ["<url>"]))
 
-    # Estimate how many download streams yt-dlp will fetch so the bar moves smoothly through
-    # both the video and audio streams (instead of resetting to 0 for the second stream).
+    # Estimate how many download streams yt-dlp fetches so the bar moves through both video and
+    # audio instead of resetting to 0 for the second stream.
     selector = ""
     for i, token in enumerate(args):
         if token == "-f" and i + 1 < len(args):
             selector = str(args[i + 1])
             break
     parts = 1 if (audio_only or "+" not in selector) else 2
-    part = 0
-    last_raw_pct = -1.0
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    out_paths = []
+    # If YouTube rate-limits/blocks the WARP egress IP, rotate WARP and retry with a fresh IP.
+    max_attempts = 4 if (is_youtube and warp_cli_path()) else 1
+    best = None
     heights = []
-    tail = []
-    try:
-        for raw in proc.stdout:
-            line = raw.rstrip("\r\n")
-            stripped = line.strip()
-            if stripped:
-                tail.append(stripped)
-                if len(tail) > 40:
-                    tail.pop(0)
-            m = PROGRESS_RE.search(line)
-            if m:
-                try:
-                    pct = max(0.0, min(100.0, float(m.group(1))))
-                except ValueError:
-                    pct = 0.0
-                if last_raw_pct >= 20.0 and pct + 5.0 < last_raw_pct and part + 1 < parts:
-                    part += 1
-                    last_raw_pct = -1.0
-                last_raw_pct = max(last_raw_pct, pct)
-                overall = ((part + pct / 100.0) / parts) * 68.0
-                reporter.update("downloading", overall, "Downloading on cloud (yt-dlp)")
-                continue
-            if line.startswith("[Merger]") or line.startswith("[ExtractAudio]") or line.startswith("[VideoConvertor]") or line.startswith("[Metadata]") or line.startswith("[EmbedThumbnail]"):
-                reporter.update("merging", 72.0, "Merging video + audio on cloud")
-                continue
-            if stripped.startswith("__HEIGHT__"):
-                value = stripped[len("__HEIGHT__"):].strip()
-                if value.isdigit():
-                    heights.append(int(value))
-                continue
-            if stripped and not stripped.startswith("[") and os.path.isfile(stripped):
-                out_paths.append(stripped)
-        rc = proc.wait()
-    except BaseException:
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            reporter.update(
+                "downloading",
+                5.0,
+                "Rotating cloud IP for YouTube (attempt %d)" % attempt,
+                force=True,
+            )
+            if not rotate_warp():
+                log("WARP rotation failed; continuing on current connection")
+        log("running yt-dlp (attempt %d/%d): %s" % (
+            attempt, max_attempts, " ".join(cmd[:-1] + ["<url>"])))
+        part = 0
+        last_raw_pct = -1.0
+        out_paths = []
+        heights = []
+        tail = []
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
         try:
-            proc.kill()
-        except Exception:
-            pass
-        raise
-    if rc != 0:
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                stripped = line.strip()
+                if stripped:
+                    tail.append(stripped)
+                    if len(tail) > 60:
+                        tail.pop(0)
+                m = PROGRESS_RE.search(line)
+                if m:
+                    try:
+                        pct = max(0.0, min(100.0, float(m.group(1))))
+                    except ValueError:
+                        pct = 0.0
+                    if last_raw_pct >= 20.0 and pct + 5.0 < last_raw_pct and part + 1 < parts:
+                        part += 1
+                        last_raw_pct = -1.0
+                    last_raw_pct = max(last_raw_pct, pct)
+                    overall = ((part + pct / 100.0) / parts) * 68.0
+                    reporter.update("downloading", overall, "Downloading on cloud (yt-dlp)")
+                    continue
+                if line.startswith("[Merger]") or line.startswith("[ExtractAudio]") or line.startswith("[VideoConvertor]") or line.startswith("[Metadata]") or line.startswith("[EmbedThumbnail]"):
+                    reporter.update("merging", 72.0, "Merging video + audio on cloud")
+                    continue
+                if stripped.startswith("__HEIGHT__"):
+                    value = stripped[len("__HEIGHT__"):].strip()
+                    if value.isdigit():
+                        heights.append(int(value))
+                    continue
+                if stripped and not stripped.startswith("[") and not stripped.startswith("{") and os.path.isfile(stripped):
+                    out_paths.append(stripped)
+            rc = proc.wait()
+        except BaseException:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+
+        if rc == 0:
+            best = out_paths[-1] if out_paths else None
+            if not best:
+                # Fallback: newest non-part file in tmp_dir
+                for name in os.listdir(tmp_dir):
+                    if name.endswith(".part") or name.endswith(".ytdl") or name.endswith(".temp"):
+                        continue
+                    p = os.path.join(tmp_dir, name)
+                    if os.path.isfile(p) and (best is None or os.path.getsize(p) > os.path.getsize(best)):
+                        best = p
+            if best:
+                break
+            raise RuntimeError("yt-dlp finished but no output file was found")
+
+        detail = " | ".join(tail[-8:])
+        log("yt-dlp attempt %d failed (exit %s): %s" % (attempt, rc, detail[:1200]))
+        if attempt < max_attempts and is_bot_check(detail):
+            clear_dir(tmp_dir)
+            continue
         raise RuntimeError("yt-dlp failed (exit %s): %s" % (rc, " | ".join(tail[-6:])))
-    best = out_paths[-1] if out_paths else None
-    if not best:
-        # Fallback: newest non-part file in tmp_dir
-        for name in os.listdir(tmp_dir):
-            if name.endswith(".part") or name.endswith(".ytdl") or name.endswith(".temp"):
-                continue
-            p = os.path.join(tmp_dir, name)
-            if os.path.isfile(p) and (best is None or os.path.getsize(p) > os.path.getsize(best)):
-                best = p
+
     if not best:
         raise RuntimeError("yt-dlp finished but no output file was found")
 
@@ -285,7 +390,7 @@ def run_ytdlp(job, tmp_dir, reporter):
         actual_q = ("%dp" % actual) if 144 <= actual <= 8640 else ""
         final_q = actual_q or label_quality
         final_stem = title if not final_q else "%s %s" % (title, final_q)
-        if final_stem != stem:
+        if final_stem != initial_stem:
             ext = os.path.splitext(best)[1]
             target = unique_path(os.path.join(tmp_dir, final_stem + ext))
             try:
