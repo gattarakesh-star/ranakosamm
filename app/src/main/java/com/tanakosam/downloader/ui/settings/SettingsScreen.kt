@@ -102,6 +102,7 @@ fun SettingsScreen(
         mutableStateOf(settings.maxConcurrentDownloads.toString())
     }
     var downloadEngine by remember { mutableStateOf(settings.downloadEngine) }
+    var askMobileDrive by remember { mutableStateOf(settings.askMobileDataForDriveUpload) }
     var aria2cReady by remember { mutableStateOf(engine.isAria2cAvailable()) }
     var cookies by remember { mutableStateOf("") }
 
@@ -551,6 +552,34 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Ask before uploads use mobile data",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            "Show a confirmation before Google Drive uploads start over mobile data",
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = askMobileDrive,
+                        onCheckedChange = {
+                            askMobileDrive = it
+                            settings.setAskMobileDataForDriveUpload(it)
+                        }
+                    )
                 }
 
                 when (val a = driveAuth) {

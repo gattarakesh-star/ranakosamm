@@ -72,7 +72,8 @@ object DownloadManager {
         val parts: Int,
         var phase: Int = 0,
         var lastPercent: Float = -1f,
-        var currentFile: String? = null
+        var currentFile: String? = null,
+        var processing: Boolean = false
     )
     private val progressTrackers = ConcurrentHashMap<String, ProgressTracker>()
 
@@ -254,16 +255,25 @@ object DownloadManager {
             ensureForegroundService(context)
 
             if (current.formatId == THUMBNAIL_FORMAT_ID) {
+                update(taskId) { it.copy(downloadedText = "Downloading thumbnail…") }
                 runThumbnailDownload(context, taskId, current)
                 return@withPermit
             }
             if (isImageFormat(current.formatId)) {
+                update(taskId) { it.copy(downloadedText = "Downloading image…") }
                 runImageDownload(context, taskId, current)
                 return@withPermit
             }
             if (current.formatId?.startsWith(DIRECT_FORMAT_PREFIX) == true) {
+                update(taskId) { it.copy(downloadedText = "Downloading file…") }
                 runDirectDownload(context, taskId, current)
                 return@withPermit
+            }
+
+            update(taskId) {
+                it.copy(
+                    downloadedText = if (current.isAudioOnly) "Downloading audio…" else "Downloading video…"
+                )
             }
 
             val engine = TanaKosamApp.instance.engine
@@ -498,17 +508,81 @@ object DownloadManager {
         return null
     }
 
+    private fun isPostProcessLine(line: String): Boolean {
+        val l = line.trim()
+        if (l.isEmpty()) return false
+        return l.contains("[Merger]") || l.contains("Merging formats into") ||
+            l.contains("[ExtractAudio]") || l.contains("[VideoRemuxer]") ||
+            l.contains("[VideoConvertor]") || l.contains("[FixupM3u8]") ||
+            l.contains("[FixupM4a]") || l.contains("[Metadata]") ||
+            l.contains("[EmbedThumbnail]") || l.contains("[ThumbnailsConvertor]") ||
+            l.contains("[MoveFiles]") || l.contains("Deleting original file")
+    }
+
+    private fun isMergeLine(line: String): Boolean {
+        val l = line.trim()
+        return l.contains("[Merger]") || l.contains("Merging formats into")
+    }
+
+    private fun isAudioConvertLine(line: String): Boolean {
+        val l = line.trim()
+        return l.contains("[ExtractAudio]") || l.contains("[VideoConvertor]") ||
+            l.contains("Destination:") && Regex(""".\.(mp3|m4a|opus|wav|ogg)$""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(l)
+    }
+
+    private fun isFinalizeLine(line: String): Boolean {
+        val l = line.trim()
+        return l.contains("[Metadata]") || l.contains("[EmbedThumbnail]") ||
+            l.contains("[ThumbnailsConvertor]") || l.contains("[MoveFiles]") ||
+            l.contains("Deleting original file")
+    }
+
+    private fun mergeStageLabel(task: DownloadTask): String = when {
+        task.formatId?.startsWith("mergemp3:") == true -> "Merging video + MP3 audio…"
+        task.formatId?.startsWith("mergeopus:") == true ||
+            task.formatId?.startsWith("mergeopust:") == true -> "Merging video + audio…"
+        else -> "Merging video + audio…"
+    }
+
+    private fun stageLabel(
+        task: DownloadTask,
+        tracker: ProgressTracker,
+        line: String,
+        rawPercent: Float
+    ): String {
+        if (tracker.processing) {
+            return when {
+                isMergeLine(line) -> mergeStageLabel(task)
+                isAudioConvertLine(line) -> "Converting audio…"
+                isFinalizeLine(line) -> if (task.isAudioOnly) "Finalizing audio…" else "Finalizing video…"
+                task.isAudioOnly -> "Finalizing audio…"
+                else -> "Finalizing video…"
+            }
+        }
+        if (task.isAudioOnly) return "Downloading audio…"
+        if (tracker.parts > 1) {
+            if (tracker.phase <= 0) return "Downloading video…"
+            if (tracker.phase >= tracker.parts - 1 && rawPercent >= 99.5f) return mergeStageLabel(task)
+            return "Downloading audio…"
+        }
+        return "Downloading video…"
+    }
+
     private fun onProgress(taskId: String, p: DownloadProgress) {
         val task = _tasks.value.find { it.id == taskId }
         val parts = if (task != null) expectedParts(task) else 1
         val rawPct = p.percent.coerceIn(0f, 100f)
-        var overall = rawPct
-        if (parts > 1) {
-            // Video and audio are downloaded as separate files, each reporting 0-100%.
-            // Track which part is downloading so the UI shows one continuous bar:
-            // video = 0-50%, audio = 50-100%, then 99% while merging.
-            val tracker = progressTrackers.computeIfAbsent(taskId) { ProgressTracker(parts) }
-            val newFile = parseProgressFile(p.line)
+        val hasProgress = Regex("""\d+(?:\.\d+)?%""").containsMatchIn(p.line)
+        val tracker = progressTrackers.computeIfAbsent(taskId) { ProgressTracker(parts) }
+        val newFile = parseProgressFile(p.line)
+        val postProcess = isPostProcessLine(p.line)
+
+        if (postProcess) {
+            // yt-dlp is merging video + audio, converting audio, or embedding metadata.
+            tracker.processing = true
+            if (tracker.phase < parts - 1) tracker.phase = parts - 1
+        } else if (!tracker.processing) {
             if (newFile != null) {
                 if (tracker.currentFile != null && tracker.currentFile != newFile &&
                     tracker.phase < parts - 1
@@ -518,16 +592,28 @@ object DownloadManager {
                 }
                 tracker.currentFile = newFile
             }
-            if (tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent &&
-                tracker.phase < parts - 1
-            ) {
-                // Next part started (or redirect/retry restarted lower): advance phase.
-                tracker.phase += 1
-                tracker.lastPercent = -1f
+            if (hasProgress) {
+                if (tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent &&
+                    tracker.phase < parts - 1
+                ) {
+                    // Next part started (or redirect/retry restarted lower): advance phase.
+                    tracker.phase += 1
+                    tracker.lastPercent = -1f
+                }
+                tracker.lastPercent = rawPct
             }
-            tracker.lastPercent = rawPct
-            overall = ((tracker.phase + rawPct / 100f) / parts * 100f).coerceIn(0f, 99.9f)
         }
+
+        val currentProgress = task?.progress ?: 0f
+        val overall = when {
+            tracker.processing -> 99.9f
+            parts > 1 && hasProgress ->
+                ((tracker.phase + rawPct / 100f) / parts * 100f).coerceIn(0f, 99.9f)
+            hasProgress -> rawPct.coerceIn(0f, 100f)
+            else -> currentProgress
+        }
+        val effectivePct = if (hasProgress) rawPct else 0f
+        val label = if (task != null) stageLabel(task, tracker, p.line, effectivePct) else ""
         update(taskId) {
             it.copy(
                 status = if (it.status == DownloadStatus.CANCELED) it.status else DownloadStatus.RUNNING,
@@ -536,7 +622,9 @@ object DownloadManager {
                 // flickering back to "Downloading" between progress lines.
                 speed = p.speed.ifBlank { it.speed },
                 eta = p.eta.ifBlank { it.eta },
-                downloadedText = p.line.take(120)
+                // A short, human-readable stage ("Downloading video…", "Downloading audio…",
+                // "Merging video + audio…") instead of raw yt-dlp/aria2c progress output.
+                downloadedText = label.ifBlank { it.downloadedText }
             )
         }
     }
@@ -603,7 +691,8 @@ object DownloadManager {
                         outputPath = path,
                         error = null,
                         speed = "",
-                        eta = ""
+                        eta = "",
+                        downloadedText = ""
                     )
                 }
                 triggerAutoDriveUpload(taskId, path)
@@ -682,7 +771,8 @@ object DownloadManager {
                         outputPath = paths.lastOrNull(),
                         error = null,
                         speed = "",
-                        eta = ""
+                        eta = "",
+                        downloadedText = ""
                     )
                 }
                 paths.lastOrNull()?.let { triggerAutoDriveUpload(taskId, it) }
@@ -729,7 +819,8 @@ object DownloadManager {
                         outputPath = path,
                         error = null,
                         speed = "",
-                        eta = ""
+                        eta = "",
+                        downloadedText = ""
                     )
                 }
                 triggerAutoDriveUpload(taskId, path)

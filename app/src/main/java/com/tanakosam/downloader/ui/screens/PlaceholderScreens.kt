@@ -35,6 +35,12 @@ import com.tanakosam.downloader.ui.common.DriveConnectDialog
 import com.tanakosam.downloader.ui.common.formatBytes
 import com.tanakosam.downloader.ui.common.outputFileSizeBytes
 
+private data class PendingDriveUpload(
+    val taskId: String,
+    val path: String,
+    val allowMetered: Boolean
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadsScreen(onBack: () -> Unit) {
@@ -49,25 +55,25 @@ fun DownloadsScreen(onBack: () -> Unit) {
         (localTasks + cloudTasks).sortedByDescending { it.createdAt }
     }
 
-    var pendingDriveUpload by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingDriveUpload by remember { mutableStateOf<PendingDriveUpload?>(null) }
 
     // Once Google sign-in succeeds, automatically upload the task the user tapped.
     LaunchedEffect(driveAuth, pendingDriveUpload) {
         val req = pendingDriveUpload
         if (req != null && driveAuth is DriveAuthState.Success) {
             pendingDriveUpload = null
-            DriveManager.upload(req.first, req.second)
+            DriveManager.upload(req.taskId, req.path, allowMetered = req.allowMetered)
         }
     }
 
-    fun requestDriveUpload(taskId: String, path: String) {
+    fun requestDriveUpload(taskId: String, path: String, allowMetered: Boolean = false) {
         if (DriveManager.hasConfig()) {
-            DriveManager.upload(taskId, path)
+            DriveManager.upload(taskId, path, allowMetered = allowMetered)
         } else {
             if (driveAuth is DriveAuthState.Success || driveAuth is DriveAuthState.Error) {
                 DriveManager.resetAuthState()
             }
-            pendingDriveUpload = taskId to path
+            pendingDriveUpload = PendingDriveUpload(taskId, path, allowMetered)
             DriveManager.startBrowserAuth()
         }
     }
@@ -190,6 +196,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
                         progress = task.progress,
                         speed = task.speed,
                         eta = task.eta,
+                        downloadedText = task.downloadedText,
                         error = task.error,
                         outputPath = task.outputPath,
                         outputSize = outputSize,
@@ -210,10 +217,13 @@ fun DownloadsScreen(onBack: () -> Unit) {
                             CloudManager.remove(task.id)
                         },
                         uploadState = uploads[task.id],
-                        onUploadToDrive = {
+                        onUploadToDrive = { allowMetered ->
                             task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
-                                requestDriveUpload(task.id, path)
+                                requestDriveUpload(task.id, path, allowMetered)
                             }
+                        },
+                        onDismissMobilePrompt = {
+                            DriveManager.clearUploadPrompt(task.id)
                         }
                     )
                 }
@@ -234,6 +244,7 @@ private fun DownloadTaskCard(
     progress: Float,
     speed: String,
     eta: String,
+    downloadedText: String = "",
     error: String?,
     outputPath: String?,
     outputSize: Long?,
@@ -244,7 +255,8 @@ private fun DownloadTaskCard(
     cloudMessage: String? = null,
     onRemoveCloud: () -> Unit = {},
     uploadState: DriveUploadState? = null,
-    onUploadToDrive: () -> Unit = {}
+    onUploadToDrive: (allowMetered: Boolean) -> Unit = {},
+    onDismissMobilePrompt: () -> Unit = {}
 ) {
     val colors = MaterialTheme.colorScheme
 
@@ -389,6 +401,17 @@ private fun DownloadTaskCard(
                 Spacer(Modifier.height(10.dp))
             }
 
+            if (!isCloud && isActive && downloadedText.isNotBlank()) {
+                Text(
+                    downloadedText,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.primary,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+
             Text(
                 statusText,
                 fontSize = 12.sp,
@@ -485,6 +508,40 @@ private fun DownloadTaskCard(
                         }
                     }
 
+                    UploadStatus.NEEDS_MOBILE_CONFIRMATION -> {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Upload paused — mobile data is on",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.primary
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            uploadState.error ?: "Uploading to Google Drive will use your internet data.",
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = colors.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = onDismissMobilePrompt) {
+                                Text("Not now")
+                            }
+                            TextButton(onClick = { onUploadToDrive(true) }) {
+                                Icon(
+                                    Icons.Default.CloudUpload,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("Use mobile data")
+                            }
+                        }
+                    }
+
                     UploadStatus.FAILED -> {
                         Spacer(Modifier.height(10.dp))
                         Text(
@@ -500,7 +557,7 @@ private fun DownloadTaskCard(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TextButton(onClick = onUploadToDrive) {
+                            TextButton(onClick = { onUploadToDrive(false) }) {
                                 Icon(
                                     Icons.Default.CloudUpload,
                                     contentDescription = null
@@ -517,7 +574,7 @@ private fun DownloadTaskCard(
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            TextButton(onClick = onUploadToDrive) {
+                            TextButton(onClick = { onUploadToDrive(false) }) {
                                 Icon(
                                     Icons.Default.CloudUpload,
                                     contentDescription = null

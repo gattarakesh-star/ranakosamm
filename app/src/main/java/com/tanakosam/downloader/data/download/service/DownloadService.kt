@@ -41,7 +41,14 @@ class DownloadService : Service() {
                     val progress = first.progress / 100f
                     val label = when (first.status) {
                         DownloadStatus.QUEUED -> "Queued: ${first.title}"
-                        DownloadStatus.RUNNING -> "${first.progress.toInt()}% • ${first.title}"
+                        DownloadStatus.RUNNING -> {
+                            val stage = first.downloadedText.takeIf { it.isNotBlank() }
+                            if (stage != null) {
+                                "${first.progress.toInt()}% • $stage • ${first.title}"
+                            } else {
+                                "${first.progress.toInt()}% • ${first.title}"
+                            }
+                        }
                         else -> first.title
                     }
                     startForeground(FOREGROUND_SERVICE_ID, buildNotification(label, progress))

@@ -2,11 +2,14 @@ package com.tanakosam.downloader.data.drive
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.tanakosam.downloader.BuildConfig
+import com.tanakosam.downloader.TanaKosamApp
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -21,7 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-enum class UploadStatus { UPLOADING, UPLOADED, FAILED }
+enum class UploadStatus { UPLOADING, NEEDS_MOBILE_CONFIRMATION, UPLOADED, FAILED }
 
 data class DriveUploadState(
     val taskId: String,
@@ -300,9 +303,38 @@ object DriveManager {
 
     // ---- Upload ---------------------------------------------------------
 
-    fun upload(taskId: String, outputPath: String) {
+    /**
+     * True when the active connection is metered (mobile data, metered hotspot, etc.).
+     * Google Drive uploads on such a connection can use a lot of the user's data plan, so
+     * we ask before starting unless the user disabled the warning or confirmed this upload.
+     */
+    private fun isOnMeteredNetwork(): Boolean = runCatching {
+        val cm = ctx().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }.getOrDefault(false)
+
+    private fun shouldAskBeforeMobileUpload(): Boolean = runCatching {
+        TanaKosamApp.instance.settings.askMobileDataForDriveUpload
+    }.getOrDefault(true)
+
+    fun upload(taskId: String, outputPath: String, allowMetered: Boolean = false) {
         if (appContext == null) return
         if (_uploads.value[taskId]?.status == UploadStatus.UPLOADING) return
+        if (!allowMetered && shouldAskBeforeMobileUpload() && isOnMeteredNetwork()) {
+            _uploads.update {
+                it + (taskId to DriveUploadState(
+                    taskId = taskId,
+                    status = UploadStatus.NEEDS_MOBILE_CONFIRMATION,
+                    progress = 0f,
+                    error = "You're on mobile data. Uploading to Google Drive will use your internet data."
+                ))
+            }
+            return
+        }
         _uploads.update {
             it + (taskId to DriveUploadState(taskId, UploadStatus.UPLOADING, 0f))
         }
@@ -333,6 +365,13 @@ object DriveManager {
                 )
                 map + (taskId to state)
             }
+        }
+    }
+
+    /** Dismisses the mobile-data confirmation prompt and returns the card to "Upload to Drive". */
+    fun clearUploadPrompt(taskId: String) {
+        _uploads.update { map ->
+            if (map[taskId]?.status == UploadStatus.NEEDS_MOBILE_CONFIRMATION) map - taskId else map
         }
     }
 

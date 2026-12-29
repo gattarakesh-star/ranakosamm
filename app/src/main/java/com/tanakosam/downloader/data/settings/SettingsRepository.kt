@@ -13,6 +13,7 @@ class SettingsRepository(private val prefs: SharedPreferences) {
     private val KEY_DOWNLOAD_ENGINE = "download_engine"
     private val KEY_CLOUD_WORKER_URL = "cloud_worker_url"
     private val KEY_CLOUD_API_KEY = "cloud_api_key"
+    private val KEY_DRIVE_ASK_MOBILE_DATA = "drive_ask_mobile_data"
 
     val isDarkTheme: Boolean
         get() = prefs.getBoolean(KEY_THEME_DARK, false)
@@ -42,6 +43,13 @@ class SettingsRepository(private val prefs: SharedPreferences) {
     /** "aria2c" (default, fast multi-connection) or "native" (built-in yt-dlp downloader). */
     val downloadEngine: String
         get() = prefs.getString(KEY_DOWNLOAD_ENGINE, "aria2c")!!
+
+    /** Ask before uploading to Google Drive over mobile data. Enabled by default. */
+    val askMobileDataForDriveUpload: Boolean
+        get() = prefs.getBoolean(KEY_DRIVE_ASK_MOBILE_DATA, true)
+
+    fun setAskMobileDataForDriveUpload(value: Boolean) =
+        prefs.edit().putBoolean(KEY_DRIVE_ASK_MOBILE_DATA, value).apply()
 
     fun setDownloadEngine(value: String) = prefs.edit().putString(KEY_DOWNLOAD_ENGINE, value).apply()
 
