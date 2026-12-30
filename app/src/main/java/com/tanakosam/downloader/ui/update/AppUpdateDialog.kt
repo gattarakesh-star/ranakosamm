@@ -205,6 +205,16 @@ fun AppUpdateDialog(
                     "Tana Kosam ${info.versionName} is available (you have ${BuildConfig.VERSION_NAME}).",
                     fontSize = 14.sp
                 )
+                val sizeBytes = info.apkSizeBytes
+                if (sizeBytes != null && sizeBytes > 0L) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Update size: ${formatBytes(sizeBytes)}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 val points = remember(info.changelog) { briefChangelogPoints(info.changelog) }
                 if (points.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))

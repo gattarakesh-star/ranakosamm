@@ -11,23 +11,26 @@ import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.lifecycleScope
 import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
 import com.tanakosam.downloader.ui.navigation.TanaKosamNav
 import com.tanakosam.downloader.ui.theme.TanaKosamTheme
 import com.tanakosam.downloader.ui.update.AppUpdateDialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    private val updateManager by lazy { AppUpdateManager(this) }
+    private var availableUpdate by mutableStateOf<AppUpdateInfo?>(null)
+    private var updateCheckRunning = false
+    private var lastUpdateCheckMs = 0L
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
@@ -39,7 +42,48 @@ class MainActivity : ComponentActivity() {
                 ) {
                     TanaKosamNav()
                 }
-                AutoUpdateCheck()
+                availableUpdate?.let { info ->
+                    AppUpdateDialog(
+                        info = info,
+                        onDismiss = {
+                            updateManager.markDismissed(info.versionName)
+                            availableUpdate = null
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        checkForAppUpdate()
+    }
+
+    /**
+     * Checks on every foregrounding of the app (with a short cooldown) so a release published
+     * while the process was still alive still shows its popup when the user reopens the app.
+     * "Cancel" hides that version until the next release; Settings -> "Check for app updates"
+     * always works on demand.
+     */
+    private fun checkForAppUpdate() {
+        if (availableUpdate != null || updateCheckRunning) return
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateCheckMs < AUTO_CHECK_COOLDOWN_MS) return
+        lastUpdateCheckMs = now
+        updateCheckRunning = true
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                updateManager.checkForUpdate()
+            }
+            updateCheckRunning = false
+            result.onSuccess { info ->
+                if (info != null) {
+                    updateManager.markChecked()
+                    if (info.versionName != updateManager.dismissedVersion()) {
+                        availableUpdate = info
+                    }
+                }
             }
         }
     }
@@ -62,40 +106,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val NOTIFICATION_PERMISSION_REQUEST = 4101
-    }
-}
-
-/**
- * Checks GitHub Releases once at every app start and shows a cancelable update dialog if a
- * newer release exists. "Cancel" hides that version until the next release; Settings ->
- * "Check for app updates" always works on demand.
- */
-@Composable
-private fun AutoUpdateCheck() {
-    val context = LocalContext.current
-    val manager = remember { AppUpdateManager(context) }
-    var update by remember { mutableStateOf<AppUpdateInfo?>(null) }
-
-    LaunchedEffect(Unit) {
-        if (!manager.shouldAutoCheck()) return@LaunchedEffect
-        val result = withContext(Dispatchers.IO) {
-            val r = manager.checkForUpdate()
-            if (r.isSuccess) manager.markChecked()
-            r
-        }
-        val info = result.getOrNull()
-        if (info != null && info.versionName != manager.dismissedVersion()) {
-            update = info
-        }
-    }
-
-    update?.let { info ->
-        AppUpdateDialog(
-            info = info,
-            onDismiss = {
-                manager.markDismissed(info.versionName)
-                update = null
-            }
-        )
+        private const val AUTO_CHECK_COOLDOWN_MS = 30_000L
     }
 }

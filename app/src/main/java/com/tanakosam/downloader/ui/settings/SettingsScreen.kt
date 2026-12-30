@@ -76,6 +76,7 @@ import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
 import com.tanakosam.downloader.data.update.UpdateInfo
 import com.tanakosam.downloader.data.update.YtDlpUpdateManager
+import com.tanakosam.downloader.ui.common.formatBytes
 import com.tanakosam.downloader.ui.update.AppUpdateDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -796,7 +797,12 @@ fun SettingsScreen(
                                 if (info != null) {
                                     appUpdate = info
                                     showAppUpdateDialog = true
-                                    appCheckMessage = "Update available: ${info.versionName}"
+                                    val size = info.apkSizeBytes
+                                    appCheckMessage = if (size != null && size > 0L) {
+                                        "Update available: ${info.versionName} (${formatBytes(size)})"
+                                    } else {
+                                        "Update available: ${info.versionName}"
+                                    }
                                 } else {
                                     appUpdate = null
                                     appCheckMessage =

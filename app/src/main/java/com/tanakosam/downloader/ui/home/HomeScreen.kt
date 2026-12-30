@@ -361,7 +361,7 @@ fun HomeScreen(
                         Spacer(modifier = Modifier.height(4.dp))
 
                         Text(
-                            text = "Always try women who are than u..it will be a respect even if they dumped u🫠",
+                            text = "always try women who are older than u...it will be a respect even if they dumped u🫠",
                             fontSize = 13.sp,
                             color = colors.onSurfaceVariant,
                             lineHeight = 19.sp
