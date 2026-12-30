@@ -445,6 +445,9 @@ object DownloadManager {
 
     fun delete(context: Context, taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
+        if (task.status == DownloadStatus.RUNNING) {
+            TanaKosamApp.instance.engine.cancel(taskId)
+        }
         // Delete the file if it's a local path
         task.outputPath?.let { path ->
             if (path.startsWith("content://")) {
@@ -456,12 +459,53 @@ object DownloadManager {
                 runCatching { File(path).delete() }
             }
         }
+        if (!task.isCloud) {
+            cleanupPartialFiles(context, task)
+        }
+        autoDriveUploadIds.remove(taskId)
         _tasks.update { list -> list.filter { it.id != taskId } }
         progressTrackers.remove(taskId)
         lastDbWrite.remove(taskId)
         runTokens.remove(taskId)
         val entity = toEntity(task)
         dbScope.launch { runCatching { db.downloadDao().delete(entity) } }
+    }
+
+    /** Removes leftover .part/.aria2 files for a canceled local download. */
+    private fun cleanupPartialFiles(context: Context, task: DownloadTask) {
+        if (task.title.isBlank()) return
+        val outDir = getOutputDir(context, task.isAudioOnly)
+        if (!outDir.exists()) return
+        val fallback = if (task.isAudioOnly) "audio" else "video"
+        val prefix = DownloadNaming.initialStem(
+            title = task.title,
+            formatLabel = task.formatLabel,
+            isAudioOnly = task.isAudioOnly,
+            fallback = fallback
+        ) + "."
+        // Never touch partials that another active download with the same title/quality
+        // may be using.
+        val inUse = _tasks.value.any { other ->
+            other.id != task.id && !other.isCloud &&
+                (other.status == DownloadStatus.RUNNING ||
+                    other.status == DownloadStatus.QUEUED ||
+                    other.status == DownloadStatus.PAUSED) &&
+                other.title.isNotBlank() &&
+                DownloadNaming.initialStem(
+                    title = other.title,
+                    formatLabel = other.formatLabel,
+                    isAudioOnly = other.isAudioOnly,
+                    fallback = if (other.isAudioOnly) "audio" else "video"
+                ) + "." == prefix
+        }
+        if (inUse) return
+        outDir.listFiles()?.forEach { file ->
+            if (!file.isFile || !file.name.startsWith(prefix)) return@forEach
+            val name = file.name
+            if (name.endsWith(".part") || name.endsWith(".aria2") || name.contains(".part-")) {
+                runCatching { file.delete() }
+            }
+        }
     }
 
     private fun buildFormatOptions(request: YoutubeDLRequest, task: DownloadTask) {
@@ -601,7 +645,11 @@ object DownloadManager {
 
     private fun parseProgressFile(line: String): String? {
         val trimmed = line.trim()
-        if (trimmed.startsWith("FILE:")) {
+        // Our yt-dlp marker is "FILE:<basename>" (no space). aria2c's progress summary
+        // also prints "FILE: /path/to/file.part" with a space; that is the active part
+        // path, not a new stream marker, and treating it as one advances the phase to
+        // 50% right after the first progress line.
+        if (trimmed.startsWith("FILE:") && !trimmed.startsWith("FILE: ")) {
             val value = trimmed.removePrefix("FILE:").trim()
             return value.takeIf { it.isNotEmpty() && !it.equals("NA", ignoreCase = true) }?.let(::fileKey)
         }

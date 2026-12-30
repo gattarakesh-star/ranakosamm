@@ -256,6 +256,13 @@ fun DownloadsScreen(onBack: () -> Unit) {
                         onRemoveCloud = {
                             CloudManager.remove(task.id)
                         },
+                        onDelete = {
+                            if (task.isCloud) {
+                                CloudManager.remove(task.id)
+                            } else {
+                                DownloadManager.delete(context, task.id)
+                            }
+                        },
                         uploadState = uploads[task.id],
                         onUploadToDrive = { allowMetered ->
                             task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
@@ -324,6 +331,7 @@ private fun DownloadTaskCard(
     onResume: () -> Unit = {},
     onCancel: () -> Unit,
     onRetry: () -> Unit,
+    onDelete: () -> Unit = {},
     isCloud: Boolean = false,
     cloudRoute: String? = null,
     cloudMessage: String? = null,
@@ -737,6 +745,17 @@ private fun DownloadTaskCard(
                             )
                             Spacer(Modifier.width(5.dp))
                             Text("Retry")
+                        }
+                    }
+
+                    if (status == DownloadStatus.CANCELED) {
+                        TextButton(onClick = onDelete) {
+                            Icon(
+                                Icons.Default.DeleteOutline,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text("Delete")
                         }
                     }
 
