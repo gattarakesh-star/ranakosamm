@@ -125,14 +125,14 @@ fun HomeScreen(
 
             // Hero section
             Text(
-                text = "Download anything.",
+                text = "It is not like ur ex.",
                 fontSize = 29.sp,
                 fontWeight = FontWeight.ExtraBold,
                 color = colors.onBackground
             )
 
             Text(
-                text = "Your videos, your way.",
+                text = "It will respond quickly.",
                 fontSize = 27.sp,
                 fontWeight = FontWeight.Bold,
                 color = colors.primary
@@ -353,7 +353,7 @@ fun HomeScreen(
 
                     Column {
                         Text(
-                            text = "Quick tip",
+                            text = "Quick notes",
                             fontWeight = FontWeight.Bold,
                             color = colors.onSurface
                         )
@@ -361,7 +361,7 @@ fun HomeScreen(
                         Spacer(modifier = Modifier.height(4.dp))
 
                         Text(
-                            text = "Paste a video URL, choose your preferred quality and format, and start downloading.",
+                            text = "Always try women who are than u..it will be a respect even if they dumped u🫠",
                             fontSize = 13.sp,
                             color = colors.onSurfaceVariant,
                             lineHeight = 19.sp
