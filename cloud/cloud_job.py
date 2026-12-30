@@ -231,9 +231,46 @@ def warp_cli_path():
     return ""
 
 
-def rotate_warp(fresh=False):
+WARP_INSTALL_SCRIPT = r"""
+set -e
+curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")
+echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $CODENAME main" > /etc/apt/sources.list.d/cloudflare-client.list
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp
+"""
+
+
+def install_warp():
+    """Installs Cloudflare WARP only when YouTube actually blocks the runner IP."""
+    if warp_cli_path():
+        return True
+    log("installing Cloudflare WARP on demand")
+    try:
+        res = subprocess.run(
+            ["sudo", "-n", "bash", "-c", WARP_INSTALL_SCRIPT],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=240,
+        )
+    except Exception as e:
+        log("WARP install failed: %s" % e)
+        return False
+    if res.returncode != 0:
+        log("WARP install failed (exit %s): %s" % (
+            res.returncode, (res.stderr or "").strip()[-300:]))
+        return False
+    return bool(warp_cli_path())
+
+
+def rotate_warp(fresh=False, install_if_missing=False):
     """Reconnects Cloudflare WARP to get a fresh egress IP (GitHub runner has passwordless sudo)."""
     warp = warp_cli_path()
+    if not warp and install_if_missing:
+        if install_warp():
+            warp = warp_cli_path()
+            fresh = True
     if not warp:
         return False
     log("rotating Cloudflare WARP egress IP%s" % (" (fresh registration)" if fresh else ""))
@@ -345,27 +382,33 @@ def run_ytdlp(job, tmp_dir, reporter):
             break
     base_parts = 1 if (audio_only or "+" not in selector) else 2
 
-    # If YouTube rate-limits/blocks the WARP egress IP, rotate WARP and retry with a fresh IP.
-    max_attempts = 8 if (is_youtube and warp_cli_path()) else 1
+    # The first attempt uses the runner IP directly (works with cookies and avoids setup
+    # time). If YouTube blocks it, WARP is installed lazily and rotated for fresh IPs.
+    max_attempts = 8 if is_youtube else 1
     best = None
     heights = []
     # Monotonic download range: 15%..70%. Across retries the bar never jumps backwards;
     # each new attempt maps its own percentage into the remaining room above the floor so
     # progress keeps moving forward smoothly instead of resetting to 15%.
     progress_floor = 15.0
+    reporter.update("starting", 15.0, "Starting cloud download", force=True)
     for attempt in range(1, max_attempts + 1):
         if attempt > 1:
             # A small real step for completing a retry attempt keeps the bar moving during
             # IP rotation while the fresh attempt reconnects.
-            progress_floor = min(24.0, max(progress_floor, 15.0 + (attempt - 1) * 0.8))
+            progress_floor = min(68.0, max(progress_floor, min(24.0, 15.0 + (attempt - 1) * 0.8)))
             reporter.update(
                 "downloading",
                 progress_floor,
-                "Trying a fresh cloud connection (attempt %d/%d)" % (attempt, max_attempts),
+                "Switching cloud connection (attempt %d/%d)" % (attempt, max_attempts),
                 force=True,
             )
-            if not rotate_warp(fresh=attempt in (3, 5, 7)):
+            if not rotate_warp(
+                fresh=attempt in (3, 5, 7), install_if_missing=(attempt == 2)
+            ):
                 log("WARP rotation failed; continuing on current connection")
+                # Without a fresh IP further retries would repeat the same block; fail fast.
+                max_attempts = min(max_attempts, attempt)
         log("running yt-dlp (attempt %d/%d): %s" % (
             attempt, max_attempts, " ".join(cmd[:-1] + ["<url>"])))
         attempt_floor = progress_floor
@@ -595,7 +638,7 @@ def upload_to_drive(local_path, remote_dir, reporter):
     return dest
 
 
-def download_direct(url, dst_path_fn, reporter, headers, progress_start=2.0, progress_end=68.0):
+def download_direct(url, dst_path_fn, reporter, headers, progress_start=15.0, progress_end=70.0):
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=120) as resp:
         ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -620,11 +663,54 @@ def download_direct(url, dst_path_fn, reporter, headers, progress_start=2.0, pro
     return dst
 
 
+def setup_heartbeat(job_json_path, message):
+    """Keeps live progress fresh while the workflow installs tools (before the real job)."""
+    try:
+        with open(job_json_path, "r") as f:
+            job = json.load(f)
+    except Exception:
+        return 0
+    url = str(job.get("progress_url") or "").strip()
+    key = str(job.get("progress_key") or "")
+    if not url:
+        return 0
+    stop_file = os.path.join(
+        os.path.dirname(os.path.abspath(job_json_path)), "heartbeat.stop")
+    payload = json.dumps({
+        "key": key,
+        "phase": "starting",
+        "progress": 15.0,
+        "message": str(message or "Preparing cloud runner")[:300],
+    }).encode("utf-8")
+    while not os.path.exists(stop_file):
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": UA},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                resp.read()
+        except Exception:
+            pass
+        for _ in range(20):
+            if os.path.exists(stop_file):
+                return 0
+            time.sleep(1.0)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--job-json", help="Path to job JSON (default: stdin)")
     ap.add_argument("--progress-file", default="")
+    ap.add_argument("--setup-heartbeat", metavar="JOB_JSON", default="")
+    ap.add_argument("--setup-message", default="Preparing cloud runner")
     args = ap.parse_args()
+
+    if args.setup_heartbeat:
+        return setup_heartbeat(args.setup_heartbeat, args.setup_message)
 
     if args.job_json:
         with open(args.job_json, "r") as f:
@@ -636,13 +722,13 @@ def main():
     remote_dir = job.get("remote_dir") or "gdrive:TanaKosam"
     tmp_root = os.environ.get("TMP_ROOT") or None
     tmp_dir = tempfile.mkdtemp(prefix="tanakosam_job_", dir=tmp_root)
-    reporter.update("starting", 1.0, "Starting cloud job", force=True)
+    reporter.update("starting", 15.0, "Starting cloud job", force=True)
     try:
         if job.get("is_direct"):
             url = job.get("url")
             if not url:
                 raise RuntimeError("No direct media URL")
-            reporter.update("downloading", 2.0, "Downloading file on cloud", force=True)
+            reporter.update("downloading", 15.0, "Downloading file on cloud", force=True)
             headers = {
                 "User-Agent": UA,
                 "Accept": "image/*,video/*,audio/*,*/*;q=0.8",
@@ -684,7 +770,7 @@ def main():
             url = job.get("url") or job.get("thumbnail_url")
             if not url:
                 raise RuntimeError("No thumbnail URL")
-            reporter.update("downloading", 2.0, "Downloading thumbnail on cloud", force=True)
+            reporter.update("downloading", 15.0, "Downloading thumbnail on cloud", force=True)
             headers = {"User-Agent": UA, "Accept": "image/*,*/*;q=0.8"}
 
             def dst_for_thumb(resp, ctype, disp):

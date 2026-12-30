@@ -337,6 +337,9 @@ private fun DownloadTaskCard(
     val isActive = status == DownloadStatus.RUNNING ||
             status == DownloadStatus.QUEUED ||
             status == DownloadStatus.PAUSED
+    // Local yt-dlp spends a few seconds extracting the link before the first progress line.
+    // Show an indeterminate bar during that wait instead of a frozen "0%" bar.
+    val awaitingStart = !isCloud && status == DownloadStatus.RUNNING && progress <= 0f
 
     val routeLabel = when (cloudRoute) {
         "github" -> "GitHub"
@@ -376,7 +379,11 @@ private fun DownloadTaskCard(
             DownloadStatus.QUEUED -> "Waiting in queue"
 
             DownloadStatus.RUNNING ->
-                "${progress.toInt()}% • ${speed.ifBlank { "Downloading" }} • ETA ${eta.ifBlank { "--" }}"
+                if (awaitingStart) {
+                    "Starting download…"
+                } else {
+                    "${progress.toInt()}% • ${speed.ifBlank { "Downloading" }} • ETA ${eta.ifBlank { "--" }}"
+                }
 
             DownloadStatus.COMPLETED ->
                 if (outputSize != null && outputSize > 0) {
@@ -467,14 +474,24 @@ private fun DownloadTaskCard(
             Spacer(Modifier.height(16.dp))
 
             if (isActive) {
-                LinearProgressIndicator(
-                    progress = (progress / 100f).coerceIn(0f, 1f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(7.dp),
-                    color = colors.primary,
-                    trackColor = colors.surfaceVariant
-                )
+                if (awaitingStart) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp),
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = (progress / 100f).coerceIn(0f, 1f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp),
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant
+                    )
+                }
 
                 Spacer(Modifier.height(10.dp))
             }

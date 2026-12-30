@@ -61,61 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg rclone openssl python3 unzip
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL -o "$HOME/.local/bin/yt-dlp" \
-            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
-          chmod +x "$HOME/.local/bin/yt-dlp"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          curl -fsSL https://deno.land/install.sh | sh
-          echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.deno/bin:$PATH"
-          yt-dlp --version
-          deno --version | head -1
-          rclone version | head -1
-          # PO token provider via its Deno script mode (no Docker service needed).
-          mkdir -p "$HOME/.config/yt-dlp/plugins/bgutil"
-          curl -fsSL -o /tmp/bgutil.zip \
-            "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
-          unzip -oq /tmp/bgutil.zip -d "$HOME/.config/yt-dlp/plugins/bgutil"
-          git clone --depth 1 --branch 2.0.2 \
-            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
-          (cd "$HOME/bgutil-ytdlp-pot-provider/server" && timeout -k 10 180 npm ci --silent --omit=dev)
-          ls "$HOME/bgutil-ytdlp-pot-provider/server/node_modules" | wc -l
-
-      - name: Start Cloudflare WARP egress
-        run: |
-          set -uo pipefail
-          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cloudflare-warp || true
-          if ! command -v warp-cli >/dev/null 2>&1; then
-            echo "cloudflare-warp package unavailable; continuing on the runner IP"
-            exit 0
-          fi
-          for i in 1 2 3; do
-            timeout 20 sudo warp-cli --accept-tos registration new && break || sleep 3
-          done
-          for i in 1 2 3; do
-            timeout 20 sudo warp-cli --accept-tos connect && break || sleep 3
-          done
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            sleep 2
-            if curl -4 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on' \
-              || curl -6 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -q '^warp=on'; then
-              echo "WARP connected"
-              break
-            fi
-          done
-          echo "IPv4: $(curl -4 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' ' || true)"
-          echo "IPv6: $(curl -6 -sS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|warp|loc|colo)=' | tr '\n' ' ' || true)"
-
-      - name: Download and upload to Google Drive
+      - name: Decrypt job payload and announce start
         env:
           CLOUD_PRIVATE_KEY: ${{ secrets.CLOUD_PRIVATE_KEY }}
           ENC_KEY: ${{ inputs.enc_key }}
@@ -241,8 +187,159 @@ jobs:
           PY
           rm -f out/meta.json
 
+          if [ "${IS_THUMBNAIL:-false}" = "true" ] || [ "${IS_DIRECT:-false}" = "true" ]; then
+            echo "NEED_YTDLP=0" >> "$GITHUB_ENV"
+          else
+            echo "NEED_YTDLP=1" >> "$GITHUB_ENV"
+          fi
+          # Tell the app the runner is awake while tools restore/install below.
+          nohup python3 cloud/cloud_job.py --setup-heartbeat out/job.json \
+            --setup-message "Preparing cloud runner" </dev/null >/dev/null 2>&1 &
+          echo $! > out/heartbeat.pid
+
+      - name: Restore full cloud tool cache
+        id: cache-full
+        if: ${{ inputs.is_thumbnail != 'true' && inputs.is_direct != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin
+            ~/.deno/bin
+            ~/.config/yt-dlp/plugins/bgutil
+            ~/bgutil-ytdlp-pot-provider
+          key: tanakosam-cloud-tools-v3-${{ runner.os }}
+
+      - name: Restore minimal cloud tool cache
+        id: cache-min
+        if: ${{ inputs.is_thumbnail == 'true' || inputs.is_direct == 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin
+          key: tanakosam-cloud-tools-v3-min-${{ runner.os }}
+
+      - name: Install cloud tools (only what the cache misses)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin" "$HOME/.deno/bin" "$HOME/.config/yt-dlp/plugins/bgutil"
+          export PATH="$HOME/.local/bin:$HOME/.deno/bin:$PATH"
+          grep -qxF "$HOME/.local/bin" "$GITHUB_PATH" 2>/dev/null || echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          grep -qxF "$HOME/.deno/bin" "$GITHUB_PATH" 2>/dev/null || echo "$HOME/.deno/bin" >> "$GITHUB_PATH"
+
+          if [ ! -x "$HOME/.local/bin/rclone" ]; then
+            tmp="$(mktemp -d)"
+            curl -fsSL --retry 3 --max-time 120 -o "$tmp/rclone.zip" \
+              "https://downloads.rclone.org/rclone-current-linux-amd64.zip"
+            unzip -oq "$tmp/rclone.zip" -d "$tmp"
+            install -m 0755 "$(find "$tmp" -type f -name rclone | head -1)" "$HOME/.local/bin/rclone"
+            rm -rf "$tmp"
+          fi
+
+          if [ "${NEED_YTDLP:-1}" = "1" ]; then
+            if [ ! -x "$HOME/.local/bin/ffmpeg" ] || [ ! -x "$HOME/.local/bin/ffprobe" ]; then
+              tmp="$(mktemp -d)"
+              if curl -fsSL --retry 2 --max-time 180 -o "$tmp/ffmpeg.tar.xz" \
+                  "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" \
+                && tar -xJf "$tmp/ffmpeg.tar.xz" -C "$tmp" \
+                && [ -n "$(find "$tmp" -type f -name ffmpeg | head -1)" ]; then
+                install -m 0755 "$(find "$tmp" -type f -name ffmpeg | head -1)" "$HOME/.local/bin/ffmpeg"
+                install -m 0755 "$(find "$tmp" -type f -name ffprobe | head -1)" "$HOME/.local/bin/ffprobe"
+              else
+                echo "static ffmpeg download failed; using apt"
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq ffmpeg
+              fi
+              rm -rf "$tmp"
+            fi
+
+            if [ ! -x "$HOME/.local/bin/yt-dlp" ]; then
+              curl -fsSL --retry 3 --max-time 180 -o "$HOME/.local/bin/yt-dlp" \
+                "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+              chmod +x "$HOME/.local/bin/yt-dlp"
+            fi
+
+            if [ ! -x "$HOME/.deno/bin/deno" ]; then
+              tmp="$(mktemp -d)"
+              curl -fsSL --retry 3 --max-time 180 -o "$tmp/deno.zip" \
+                "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+              unzip -oq "$tmp/deno.zip" -d "$HOME/.deno/bin"
+              chmod +x "$HOME/.deno/bin/deno"
+              rm -rf "$tmp"
+            fi
+
+            plugin_dir="$HOME/.config/yt-dlp/plugins/bgutil"
+            if [ ! -d "$HOME/bgutil-ytdlp-pot-provider/server/node_modules" ]; then
+              if [ ! -f "$HOME/bgutil-ytdlp-pot-provider/server/package.json" ]; then
+                rm -rf "$HOME/bgutil-ytdlp-pot-provider"
+                git clone --depth 1 --branch 2.0.2 \
+                  https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git \
+                  "$HOME/bgutil-ytdlp-pot-provider"
+              fi
+              (cd "$HOME/bgutil-ytdlp-pot-provider/server" && npm ci --silent --omit=dev)
+            fi
+            if [ -z "$(ls -A "$plugin_dir" 2>/dev/null || true)" ]; then
+              tmp="$(mktemp -d)"
+              curl -fsSL --retry 3 --max-time 120 -o "$tmp/bgutil.zip" \
+                "https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/latest/download/bgutil-ytdlp-pot-provider.zip"
+              unzip -oq "$tmp/bgutil.zip" -d "$plugin_dir"
+              rm -rf "$tmp"
+            fi
+
+            yt-dlp --version
+            deno --version | head -1
+            ffmpeg -version | head -1
+          fi
+          rclone version | head -1
+
+      # Save immediately after tools are ready so a later download failure still keeps the
+      # cache warm for retries instead of re-downloading everything on the next job.
+      - name: Save full cloud tool cache
+        if: ${{ success() && steps.cache-full.outputs.cache-hit != 'true' && inputs.is_thumbnail != 'true' && inputs.is_direct != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.local/bin
+            ~/.deno/bin
+            ~/.config/yt-dlp/plugins/bgutil
+            ~/bgutil-ytdlp-pot-provider
+          key: tanakosam-cloud-tools-v3-${{ runner.os }}
+
+      - name: Save minimal cloud tool cache
+        if: ${{ success() && steps.cache-min.outputs.cache-hit != 'true' && (inputs.is_thumbnail == 'true' || inputs.is_direct == 'true') }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/bin
+          key: tanakosam-cloud-tools-v3-min-${{ runner.os }}
+
+      - name: Download and upload to Google Drive
+        env:
+          ENC_KEY: ${{ inputs.enc_key }}
+          ENC_TOKEN: ${{ inputs.enc_token }}
+          JOB_ID: ${{ inputs.job_id }}
+          JOB_URL: ${{ inputs.url }}
+          JOB_TITLE: ${{ inputs.title }}
+          FORMAT_ARGS_B64: ${{ inputs.format_args_b64 }}
+          IS_THUMBNAIL: ${{ inputs.is_thumbnail }}
+          THUMBNAIL_URL: ${{ inputs.thumbnail_url }}
+          IS_DIRECT: ${{ inputs.is_direct }}
+          DIRECT_EXT: ${{ inputs.direct_ext }}
+          RCLONE_CONFIG: ${{ github.workspace }}/out/rclone.conf
+        run: |
+          set -euo pipefail
+          if [ -f out/heartbeat.pid ]; then
+            touch out/heartbeat.stop
+            sleep 0.5
+            hb_pid="$(cat out/heartbeat.pid 2>/dev/null || true)"
+            if [ -n "$hb_pid" ]; then kill "$hb_pid" 2>/dev/null || true; fi
+            rm -f out/heartbeat.pid
+          fi
           python3 cloud/cloud_job.py --job-json out/job.json
 
       - name: Cleanup
         if: always()
-        run: rm -rf out
+        run: |
+          if [ -f out/heartbeat.pid ]; then
+            touch out/heartbeat.stop
+            kill "$(cat out/heartbeat.pid)" 2>/dev/null || true
+          fi
+          rm -rf out

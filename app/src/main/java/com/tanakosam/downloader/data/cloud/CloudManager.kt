@@ -209,6 +209,7 @@ object CloudManager {
                     cloudJobId = jobId,
                     cloudRoute = route,
                     status = DownloadStatus.QUEUED,
+                    progress = maxOf(it.progress, 5f),
                     cloudMessage = if (route == "github") {
                         "Queued on GitHub cloud"
                     } else {

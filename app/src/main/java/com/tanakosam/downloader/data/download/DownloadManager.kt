@@ -71,10 +71,11 @@ object DownloadManager {
 
     /** Tracks multi-part (video + audio) downloads so progress is combined into one 0-100% bar. */
     private data class ProgressTracker(
-        val parts: Int,
+        var parts: Int,
         var phase: Int = 0,
         var lastPercent: Float = -1f,
         var currentFile: String? = null,
+        var partTotalBytes: Double? = null,
         var processing: Boolean = false
     )
     private val progressTrackers = ConcurrentHashMap<String, ProgressTracker>()
@@ -340,7 +341,7 @@ object DownloadManager {
 
             update(taskId) {
                 it.copy(
-                    downloadedText = if (current.isAudioOnly) "Downloading audio…" else "Downloading video…"
+                    downloadedText = if (current.isAudioOnly) "Preparing audio download…" else "Preparing download…"
                 )
             }
 
@@ -374,6 +375,10 @@ object DownloadManager {
             // the exact moment a video+audio download moves from part 1 to part 2 so the
             // combined progress bar advances smoothly instead of guessing from percent drops.
             request.addOption("--print", "before_dl:FILE:%(filename)s")
+            // The selected format id is "137+140" when two streams are fetched and "22" for a
+            // single combined stream. Reading it avoids guessing the stream count from the
+            // selector's fallbacks (which wrongly split single-stream downloads across 0-50%).
+            request.addOption("--print", "before_dl:FORMATS:%(format_id)s")
             // "--print" implies quiet mode, which hides all download progress lines unless
             // "--progress" is also passed. Without it the UI stays at 0% until completion.
             request.addOption("--progress")
@@ -591,15 +596,54 @@ object DownloadManager {
         return 2
     }
 
+    private fun fileKey(name: String): String =
+        name.trim().substringAfterLast('/').substringAfterLast('\\')
+
     private fun parseProgressFile(line: String): String? {
         val trimmed = line.trim()
         if (trimmed.startsWith("FILE:")) {
-            return trimmed.removePrefix("FILE:").trim().takeIf { it.isNotEmpty() }
+            val value = trimmed.removePrefix("FILE:").trim()
+            return value.takeIf { it.isNotEmpty() && !it.equals("NA", ignoreCase = true) }?.let(::fileKey)
         }
+        // Destination lines are full paths while FILE markers are basenames; compare only
+        // the file name so the same stream never looks like a second part.
         val destMarker = "[download] Destination:"
         val idx = trimmed.indexOf(destMarker)
         if (idx >= 0) {
-            return trimmed.substring(idx + destMarker.length).trim().takeIf { it.isNotEmpty() }
+            val value = trimmed.substring(idx + destMarker.length).trim()
+            return value.takeIf { it.isNotEmpty() && !it.equals("NA", ignoreCase = true) }?.let(::fileKey)
+        }
+        return null
+    }
+
+    /** Number of streams in yt-dlp's "FORMATS:137+140" marker (1 for a combined stream). */
+    private fun parseRequestedFormats(line: String): Int? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("FORMATS:")) return null
+        val raw = trimmed.removePrefix("FORMATS:").trim()
+        if (raw.isEmpty() || raw.equals("NA", ignoreCase = true)) return null
+        return raw.split('+').count { it.isNotBlank() }.coerceIn(1, 4)
+    }
+
+    /** Parses the total size shown on a yt-dlp/aria2c progress line (used to spot a new stream). */
+    private fun parseProgressTotal(line: String): Double? {
+        fun toBytes(number: String, unit: String): Double? {
+            val value = number.toDoubleOrNull() ?: return null
+            val multiplier = when (unit.uppercase()) {
+                "GB", "GIB" -> 1024.0 * 1024.0 * 1024.0
+                "MB", "MIB" -> 1024.0 * 1024.0
+                "KB", "KIB" -> 1024.0
+                else -> 1.0
+            }
+            return value * multiplier
+        }
+        // Built-in downloader: "[download]  10.3% of 614.43KiB at ..."
+        Regex("""\bof\s+~?\s*([0-9.]+)\s*([KMGT]?i?B)\b""").find(line)?.let { m ->
+            return toBytes(m.groupValues[1], m.groupValues[2])
+        }
+        // aria2c summary: "[#e32f1e 96KiB/614KiB(15%) CN:1 DL:52KiB ETA:9s]"
+        Regex("""[0-9.]+[KMGT]?i?B/([0-9.]+)\s*([KMGT]?i?B)\(""").find(line)?.let { m ->
+            return toBytes(m.groupValues[1], m.groupValues[2])
         }
         return null
     }
@@ -677,10 +721,19 @@ object DownloadManager {
             TanaKosamApp.instance.engine.cancel(taskId)
             return
         }
-        val parts = if (task != null) expectedParts(task) else 1
         val rawPct = p.percent.coerceIn(0f, 100f)
         val hasProgress = Regex("""\d+(?:\.\d+)?%""").containsMatchIn(p.line)
-        val tracker = progressTrackers.computeIfAbsent(taskId) { ProgressTracker(parts) }
+        val initialParts = if (task != null) expectedParts(task) else 1
+        val tracker = progressTrackers.computeIfAbsent(taskId) { ProgressTracker(initialParts) }
+        // yt-dlp tells us the real stream count ("137+140" -> 2, "22" -> 1) before the first
+        // progress line. Only apply it before progress starts so the scale cannot jump midway.
+        val requestedFormats = parseRequestedFormats(p.line)
+        if (requestedFormats != null && !tracker.processing &&
+            tracker.phase == 0 && tracker.lastPercent < 0f
+        ) {
+            tracker.parts = requestedFormats
+        }
+        val parts = tracker.parts
         val newFile = parseProgressFile(p.line)
         val postProcess = isPostProcessLine(p.line)
 
@@ -691,24 +744,35 @@ object DownloadManager {
             if (tracker.phase < parts - 1) tracker.phase = parts - 1
         } else if (!tracker.processing) {
             if (newFile != null) {
-                if (newFile == "NA") {
-                    // --print before_dl emits no filepath for some streams; ignore.
-                } else if (tracker.currentFile != null && tracker.currentFile != newFile &&
-                    tracker.phase < parts - 1
-                ) {
+                val changedFile = tracker.currentFile != null && tracker.currentFile != newFile
+                if (changedFile && tracker.phase < parts - 1 && tracker.lastPercent >= 0f) {
+                    // A different file started after real progress: second stream.
                     tracker.phase += 1
                     tracker.lastPercent = -1f
+                    tracker.partTotalBytes = null
                 }
-                if (newFile != "NA") tracker.currentFile = newFile
+                tracker.currentFile = newFile
             }
             if (hasProgress) {
-                val dropped = tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent
-                if (dropped && tracker.phase < parts - 1) {
-                    // Next part started (or redirect/retry restarted lower): advance phase.
-                    tracker.phase += 1
-                    tracker.lastPercent = -1f
-                } else if (tracker.lastPercent >= 0f) {
-                    // Never let tiny progress-line glitches pull the bar backwards.
+                val total = parseProgressTotal(p.line)
+                if (tracker.lastPercent >= 0f && rawPct + 3f < tracker.lastPercent) {
+                    val totalChanged = total != null && tracker.partTotalBytes != null &&
+                        kotlin.math.abs(total - tracker.partTotalBytes!!) >
+                        maxOf(1.0, tracker.partTotalBytes!! * 0.02)
+                    val finishedStream = tracker.lastPercent >= 99f && rawPct < 60f
+                    if ((totalChanged || finishedStream) && tracker.phase < parts - 1) {
+                        // Second stream started at a lower percent with a new total size. A
+                        // retry of the same stream keeps the total, so it must not advance here.
+                        tracker.phase += 1
+                        tracker.lastPercent = -1f
+                        tracker.partTotalBytes = null
+                    }
+                }
+                if (total != null && tracker.partTotalBytes == null) {
+                    tracker.partTotalBytes = total
+                }
+                if (tracker.lastPercent >= 0f) {
+                    // Never let retries or tiny progress-line glitches pull the bar backwards.
                     effectiveRaw = maxOf(rawPct, tracker.lastPercent)
                 }
                 tracker.lastPercent = effectiveRaw

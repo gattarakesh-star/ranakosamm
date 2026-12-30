@@ -245,8 +245,8 @@ The app now uses `cloud/cloudflare-worker.js` on Cloudflare Workers instead of a
   `durable_object_namespace` binding.
 - Flow: app POSTs `/api/jobs` -> Worker encrypts Drive token + OAuth client fields + quality,
   audio flag and cookies -> triggers the GitHub Actions workflow -> app polls `/api/jobs/<id>` ->
-  GitHub runner downloads (Cloudflare WARP egress + bgutil PO token provider + Deno) and uploads to
-  the user's Google Drive.
+  GitHub runner downloads (cached ffmpeg/rclone/yt-dlp/Deno/bgutil toolchain; Cloudflare WARP is
+  installed on demand only when YouTube blocks the runner IP) and uploads to the user's Google Drive.
 - Video files are named `"<original title> <height>p.<ext>"`; audio files are named
   `"<original title>.<mp3|m4a|opus|...>"` on both local and cloud downloads.
 - Files over 10 GB are not sent to GitHub cloud; the app warns and downloads locally using the
