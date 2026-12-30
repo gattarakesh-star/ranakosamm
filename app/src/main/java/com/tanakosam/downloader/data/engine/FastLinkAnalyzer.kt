@@ -55,22 +55,14 @@ object FastLinkAnalyzer {
         """https?://[^"'<>\\\s]+?\.(?:mp4|webm|mov|m4v)(?:\?[^"'<>\\\s]*)?""",
         RegexOption.IGNORE_CASE
     )
+    private val THUMB_DIMENSION_REGEX = Regex("""(?<![0-9])(\d{2,4})x(\d{2,4})(?![0-9])""")
+    private val THUMB_FILENAME_REGEX = Regex("""(?:^|[_.-])t(?:\.av1)?\.(?:mp4|webm|mov|m4v)$""")
 
-    /** Hosts yt-dlp handles well with multiple qualities; skip generic HTML sniffing there. */
-    private val KNOWN_SITE_HOSTS = listOf(
-        "youtube.com", "youtu.be", "youtube-nocookie.com",
-        "instagram.com", "instagr.am",
-        "facebook.com", "fb.com", "fb.watch", "messenger.com",
-        "twitter.com", "x.com", "t.co",
-        "tiktok.com", "threads.net", "threads.com", "reddit.com", "redd.it",
-        "vimeo.com", "dailymotion.com", "dai.ly",
-        "twitch.tv", "soundcloud.com", "spotify.com", "bandcamp.com",
-        "pinterest.com", "snapchat.com", "linkedin.com", "bilibili.com",
-        "rumble.com", "odysee.com", "streamable.com", "imgur.com",
-        "vk.com", "ok.ru", "rutube.ru", "sharechat.com"
-    )
+    /** HTML already fetched by the direct-link probe, so generic analysis avoids a second request. */
+    data class PageHtml(val url: String, val html: String)
 
-    suspend fun analyze(rawUrl: String): VideoMeta? = withContext(Dispatchers.IO) {
+    suspend fun analyze(rawUrl: String, prefetchedPage: PageHtml? = null): VideoMeta? =
+        withContext(Dispatchers.IO) {
         val url = rawUrl.trim()
         if (!url.startsWith("http://", ignoreCase = true) &&
             !url.startsWith("https://", ignoreCase = true)
@@ -86,8 +78,8 @@ object FastLinkAnalyzer {
                     host == "dai.ly" -> analyzeDailymotion(url)
                 host == "twitter.com" || host.endsWith(".twitter.com") ||
                     host == "x.com" || host.endsWith(".x.com") -> analyzeTwitter(url)
-                KNOWN_SITE_HOSTS.none { host == it || host.endsWith(".$it") } ->
-                    analyzeGenericPage(url)
+                !KnownSiteHosts.isKnownPageHost(host) ->
+                    analyzeGenericPage(url, prefetchedPage)
                 else -> null
             }
         } catch (t: Throwable) {
@@ -342,8 +334,10 @@ object FastLinkAnalyzer {
 
     // ---- Generic HTML page with a direct video URL --------------------------
 
-    private fun analyzeGenericPage(url: String): VideoMeta? {
-        val html = httpGet(url, accept = "text/html,application/xhtml+xml,*/*;q=0.8") ?: return null
+    private fun analyzeGenericPage(url: String, prefetchedPage: PageHtml? = null): VideoMeta? {
+        val html = prefetchedPage?.html?.takeIf { it.isNotBlank() }
+            ?: httpGet(url, accept = "text/html,application/xhtml+xml,*/*;q=0.8")
+            ?: return null
         val decoded = decodeHtmlEntities(html)
             .replace("\\/", "/")
             .replace("\\u0026", "&")
@@ -358,6 +352,7 @@ object FastLinkAnalyzer {
                 .trim('"', '\'', ' ')
             if (!cleaned.startsWith("http://") && !cleaned.startsWith("https://")) return
             val ext = directVideoExt(cleaned) ?: return
+            if (isPreviewOrThumbnailMedia(cleaned)) return
             candidates.putIfAbsent(cleaned, ext)
         }
 
@@ -432,6 +427,33 @@ object FastLinkAnalyzer {
             path.endsWith(".gif") -> "gif"
             else -> "jpg"
         }
+    }
+
+    /**
+     * Rejects short thumbnail/preview MP4s that many tube sites embed in their HTML. Treating
+     * one of those as the main video hides the real multi-quality streams in yt-dlp.
+     */
+    private fun isPreviewOrThumbnailMedia(raw: String): Boolean {
+        val lower = raw.lowercase(Locale.US)
+        val host = runCatching { URL(raw).host.lowercase(Locale.US) }.getOrDefault("")
+        val path = lower.substringBefore('?').substringBefore('#')
+        val query = lower.substringAfter('?', "")
+        if (host.split('.').any { part ->
+                part.contains("thumb") || part.contains("preview") || part.contains("poster") ||
+                    part.contains("sprite") || part.contains("storyboard")
+            }
+        ) return true
+        if (path.contains("thumbnail") || path.contains("/thumb") || path.contains("preview") ||
+            path.contains("storyboard") || path.contains("sprite") ||
+            query.contains("thumbnail") || query.contains("preview")
+        ) return true
+        if (THUMB_FILENAME_REGEX.containsMatchIn(path.substringAfterLast('/'))) return true
+        for (m in THUMB_DIMENSION_REGEX.findAll(path)) {
+            val w = m.groupValues[1].toIntOrNull() ?: continue
+            val h = m.groupValues[2].toIntOrNull() ?: continue
+            if (w in 1..640 && h in 1..360 && w >= h) return true
+        }
+        return false
     }
 
     private fun isDirectVideoUrl(url: String): Boolean {

@@ -1,5 +1,6 @@
 package com.tanakosam.downloader.data.engine
 
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -9,6 +10,11 @@ import java.util.Locale
  * Info about a link that points straight at an image / video / audio file
  * (for example a Telegram/TeleDrive `?dl=1` photo link with no file extension in the path).
  */
+sealed class LinkProbeResult {
+    data class Direct(val info: DirectLinkInfo) : LinkProbeResult()
+    data class Page(val url: String, val html: String) : LinkProbeResult()
+}
+
 data class DirectLinkInfo(
     val url: String,
     val contentType: String,
@@ -53,17 +59,6 @@ object DirectLinkSupport {
         "application/x-download"
     )
     private val PAGE_TYPES = listOf("text/", "html", "json", "xml", "javascript")
-    /** Hosts whose links are web pages (handled by yt-dlp / site extractors), not media files. */
-    private val PAGE_HOSTS = setOf(
-        "youtube.com", "youtu.be", "youtube-nocookie.com",
-        "instagram.com", "facebook.com", "fb.com", "fb.watch", "messenger.com",
-        "twitter.com", "x.com", "t.co", "tiktok.com", "threads.net", "threads.com",
-        "reddit.com", "redd.it", "vimeo.com", "dailymotion.com", "dai.ly",
-        "twitch.tv", "soundcloud.com", "spotify.com", "bandcamp.com",
-        "pinterest.com", "snapchat.com", "linkedin.com", "bilibili.com",
-        "rumble.com", "odysee.com", "streamable.com", "imgur.com",
-        "vk.com", "ok.ru", "rutube.ru", "sharechat.com"
-    )
 
     /** True when [rawUrl] is an http(s) link on a host that might serve a direct media file. */
     fun shouldProbe(rawUrl: String): Boolean {
@@ -72,10 +67,97 @@ object DirectLinkSupport {
             !trimmed.startsWith("https://", ignoreCase = true)
         ) return false
         val host = runCatching {
-            URL(trimmed).host?.lowercase(Locale.US)?.removePrefix("www.")
+            URL(trimmed).host?.lowercase(Locale.US)
         }.getOrNull() ?: return false
-        return PAGE_HOSTS.none { host == it || host.endsWith(".$it") }
+        return !KnownSiteHosts.isKnownPageHost(host)
     }
+
+    /**
+     * Like [probe], but when the URL turns out to be an HTML page its body is returned too.
+     * This lets generic page analysis reuse the page request instead of fetching it twice.
+     * Direct media links still resolve to [LinkProbeResult.Direct] without downloading the body.
+     */
+    fun probeOrFetchPage(rawUrl: String, maxPageBytes: Int = MAX_PAGE_BYTES): LinkProbeResult? {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) return null
+        var current = trimmed
+        var redirects = 0
+        while (redirects <= 5) {
+            val conn = try {
+                (URL(current).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = PROBE_CONNECT_TIMEOUT_MS
+                    readTimeout = PROBE_READ_TIMEOUT_MS
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    setRequestProperty("User-Agent", BROWSER_UA)
+                    setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+                    setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                    setRequestProperty("Accept-Encoding", "identity")
+                }
+            } catch (_: Throwable) {
+                return null
+            }
+            var fellBackToRangedProbe = false
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")
+                    if (location.isNullOrBlank()) return null
+                    current = URL(URL(current), location).toString()
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) return null
+
+                val contentType = conn.contentType.orEmpty().substringBefore(';').trim().lowercase(Locale.US)
+                if (contentType.startsWith("text/html") || contentType.startsWith("application/xhtml")) {
+                    val html = readLimited(conn, maxPageBytes) ?: return null
+                    return LinkProbeResult.Page(current, html)
+                }
+                // Non-page response: classify using response headers without reading the body.
+                if (PAGE_TYPES.any { contentType.contains(it) }) return null
+                val declaredLength = conn.contentLengthLong.takeIf { it > 0 } ?: -1L
+                if (declaredLength <= 0) {
+                    // Some servers only expose the total size on a ranged GET; fall back once.
+                    fellBackToRangedProbe = true
+                } else {
+                    val dispositionName = parseContentDispositionFilename(conn.getHeaderField("Content-Disposition"))
+                    val urlName = fileNameFromUrl(current)
+                    val fileName = dispositionName ?: urlName
+                    val info = classify(trimmed, contentType, fileName, declaredLength)
+                    if (info != null) return LinkProbeResult.Direct(info)
+                    return null
+                }
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+            if (fellBackToRangedProbe) {
+                val info = probe(trimmed) ?: return null
+                return LinkProbeResult.Direct(info)
+            }
+        }
+        return null
+    }
+
+    private fun readLimited(conn: HttpURLConnection, maxBytes: Int): String? = runCatching {
+        val deadline = System.currentTimeMillis() + PAGE_READ_BUDGET_MS
+        conn.inputStream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (out.size() < maxBytes) {
+                if (System.currentTimeMillis() > deadline) break
+                val n = input.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, minOf(n, maxBytes - out.size()))
+            }
+            out.toString("UTF-8")
+        }
+    }.getOrNull()
 
     /**
      * Extension for a downloaded media file: prefers the MIME type, then Content-Disposition,
@@ -262,4 +344,6 @@ object DirectLinkSupport {
 
     private const val PROBE_CONNECT_TIMEOUT_MS = 3500
     private const val PROBE_READ_TIMEOUT_MS = 4500
+    private const val MAX_PAGE_BYTES = 2 * 1024 * 1024
+    private const val PAGE_READ_BUDGET_MS = 5000L
 }

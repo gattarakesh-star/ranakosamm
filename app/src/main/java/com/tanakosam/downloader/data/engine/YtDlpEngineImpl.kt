@@ -165,14 +165,21 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             // tiny ranged request first. yt-dlp's generic extractor is slow to start (~3s) and
             // fails post-processing on plain images/videos with no extension. These links are
             // analyzed and downloaded natively with exact byte-based progress instead.
+            var prefetchedPage: FastLinkAnalyzer.PageHtml? = null
             if (DirectLinkSupport.shouldProbe(cleanUrl)) {
-                val direct = runCatching { DirectLinkSupport.probe(cleanUrl) }.getOrNull()
-                if (direct != null) {
-                    Log.i(
-                        TAG,
-                        "Direct ${direct.kind} link ${direct.contentType} ${direct.contentLength}B (${direct.fileName})"
-                    )
-                    return@runCatching directLinkMeta(cleanUrl, direct)
+                when (val probe = runCatching { DirectLinkSupport.probeOrFetchPage(cleanUrl) }.getOrNull()) {
+                    is LinkProbeResult.Direct -> {
+                        val direct = probe.info
+                        Log.i(
+                            TAG,
+                            "Direct ${direct.kind} link ${direct.contentType} ${direct.contentLength}B (${direct.fileName})"
+                        )
+                        return@runCatching directLinkMeta(cleanUrl, direct)
+                    }
+                    is LinkProbeResult.Page -> {
+                        prefetchedPage = FastLinkAnalyzer.PageHtml(probe.url, probe.html)
+                    }
+                    null -> Unit
                 }
             }
             // Instant YouTube analysis: a single InnerTube player request (~0.3-0.6s) gives
@@ -196,7 +203,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             // Fast non-YouTube paths: Instagram/Dailymotion/Twitter JSON APIs and plain HTML
             // pages exposing a direct MP4 are analyzed with one quick request instead of
             // starting yt-dlp's Python runtime (~3s). Any miss falls through to yt-dlp.
-            val fastOther = runCatching { FastLinkAnalyzer.analyze(cleanUrl) }
+            val fastOther = runCatching { FastLinkAnalyzer.analyze(cleanUrl, prefetchedPage) }
                 .onFailure { Log.w(TAG, "Fast link analysis failed: ${it.message}") }
                 .getOrNull()
             if (fastOther != null && fastOther.formats.isNotEmpty()) {
