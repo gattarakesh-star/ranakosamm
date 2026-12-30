@@ -50,6 +50,7 @@ import urllib.request
 PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 DEST_RE = re.compile(r"\[download\]\s+Destination:\s*(.+)$")
 FORMATS_RE = re.compile(r"Downloading\s+(\d+)\s+format\(s\)")
+FILE_RE = re.compile(r"^FILE:(.+)$")
 QUALITY_RE = re.compile(r"^(\d{3,4})p$")
 UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -137,6 +138,8 @@ class Reporter:
         progress = round(max(0.0, min(100.0, float(progress))), 1)
         message = str(message or "")[:300]
         terminal = phase in ("completed", "failed")
+        if not terminal and self.last_phase not in ("", "completed", "failed") and self.last_progress >= 0:
+            progress = max(progress, self.last_progress)
         with self.lock:
             write_progress(self.progress_file, phase, progress, message)
             old_phase = self.last_phase
@@ -313,6 +316,7 @@ def run_ytdlp(job, tmp_dir, reporter):
         "--socket-timeout", "30",
         "--print", "after_move:filepath",
         "--print", "after_move:__HEIGHT__%(height)s",
+        "--print", "before_dl:FILE:%(filename)s",
         "--verbose",
         "-o", out_template,
     ]
@@ -331,34 +335,47 @@ def run_ytdlp(job, tmp_dir, reporter):
         cmd += ["--cookies", cookies]
     cmd.append(job["url"])
 
-    # Estimate how many download streams yt-dlp fetches so the bar moves through both video and
-    # audio instead of resetting to 0 for the second stream.
+    # Initial guess for how many streams yt-dlp fetches (video + audio or a single merged
+    # file). The real count arrives in yt-dlp's "Downloading N format(s)" line and is only
+    # applied before the first progress line so the scale never changes mid-download.
     selector = ""
     for i, token in enumerate(args):
         if token == "-f" and i + 1 < len(args):
             selector = str(args[i + 1])
             break
-    parts = 1 if (audio_only or "+" not in selector) else 2
+    base_parts = 1 if (audio_only or "+" not in selector) else 2
 
     # If YouTube rate-limits/blocks the WARP egress IP, rotate WARP and retry with a fresh IP.
     max_attempts = 8 if (is_youtube and warp_cli_path()) else 1
     best = None
     heights = []
+    # Monotonic download range: 15%..70%. Across retries the bar never jumps backwards;
+    # each new attempt maps its own percentage into the remaining room above the floor so
+    # progress keeps moving forward smoothly instead of resetting to 15%.
+    progress_floor = 15.0
     for attempt in range(1, max_attempts + 1):
         if attempt > 1:
+            # A small real step for completing a retry attempt keeps the bar moving during
+            # IP rotation while the fresh attempt reconnects.
+            progress_floor = min(24.0, max(progress_floor, 15.0 + (attempt - 1) * 0.8))
             reporter.update(
                 "downloading",
-                15.0,
-                "Rotating cloud IP for YouTube (attempt %d)" % attempt,
+                progress_floor,
+                "Trying a fresh cloud connection (attempt %d/%d)" % (attempt, max_attempts),
                 force=True,
             )
             if not rotate_warp(fresh=attempt in (3, 5, 7)):
                 log("WARP rotation failed; continuing on current connection")
         log("running yt-dlp (attempt %d/%d): %s" % (
             attempt, max_attempts, " ".join(cmd[:-1] + ["<url>"])))
+        attempt_floor = progress_floor
+        parts = base_parts
         part = 0
         last_raw_pct = -1.0
         last_dest = ""
+        seen_progress = False
+        attempt_frac = 0.0
+        attempt_reported = attempt_floor
         out_paths = []
         heights = []
         tail = []
@@ -381,15 +398,23 @@ def run_ytdlp(job, tmp_dir, reporter):
                 if fm:
                     # yt-dlp reports exactly how many streams it will fetch, which is more
                     # accurate than guessing from the selector (fallback selectors contain
-                    # "+" even when a single combined stream is chosen).
-                    try:
-                        parts = max(1, min(4, int(fm.group(1))))
-                    except ValueError:
-                        pass
-                dm = DEST_RE.search(line)
-                if dm:
-                    dest = dm.group(1).strip()
-                    if dest and dest != last_dest:
+                    # "+" even when a single combined stream is chosen). Only trust it before
+                    # progress starts so the bar's scale never changes mid-download.
+                    if not seen_progress:
+                        try:
+                            parts = max(1, min(4, int(fm.group(1))))
+                        except ValueError:
+                            pass
+                file_marker = FILE_RE.match(stripped)
+                dest = ""
+                if file_marker:
+                    dest = file_marker.group(1).strip()
+                else:
+                    dm = DEST_RE.search(line)
+                    if dm:
+                        dest = dm.group(1).strip()
+                if dest:
+                    if dest != "NA" and dest != last_dest:
                         if last_dest and part + 1 < parts:
                             part += 1
                             last_raw_pct = -1.0
@@ -397,17 +422,26 @@ def run_ytdlp(job, tmp_dir, reporter):
                     continue
                 m = PROGRESS_RE.search(line)
                 if m:
+                    seen_progress = True
                     try:
                         pct = max(0.0, min(100.0, float(m.group(1))))
                     except ValueError:
                         pct = 0.0
-                    if last_raw_pct >= 20.0 and pct + 5.0 < last_raw_pct and part + 1 < parts:
+                    if last_raw_pct >= 80.0 and pct < 5.0 and part + 1 < parts:
+                        # Second stream started without a file marker (generic fallback).
                         part += 1
                         last_raw_pct = -1.0
                     if pct >= last_raw_pct:
                         last_raw_pct = pct
-                    overall = 15.0 + ((part + pct / 100.0) / parts) * 55.0
-                    reporter.update("downloading", overall, "Downloading on cloud (yt-dlp)")
+                    frac = min(1.0, (part + pct / 100.0) / max(1, parts))
+                    if frac > attempt_frac:
+                        attempt_frac = frac
+                    else:
+                        frac = attempt_frac
+                    overall = attempt_floor + (70.0 - attempt_floor) * frac
+                    if overall > attempt_reported:
+                        attempt_reported = overall
+                    reporter.update("downloading", attempt_reported, "Downloading on cloud (yt-dlp)")
                     continue
                 if line.startswith("[Merger]") or line.startswith("[ExtractAudio]") or line.startswith("[VideoConvertor]") or line.startswith("[Metadata]") or line.startswith("[EmbedThumbnail]"):
                     reporter.update("merging", 72.0, "Merging video + audio on cloud")
@@ -443,6 +477,7 @@ def run_ytdlp(job, tmp_dir, reporter):
 
         detail = " | ".join(tail[-8:])
         log("yt-dlp attempt %d failed (exit %s): %s" % (attempt, rc, detail[:1200]))
+        progress_floor = max(progress_floor, attempt_reported)
         if attempt < max_attempts and is_bot_check(detail):
             clear_dir(tmp_dir)
             continue
