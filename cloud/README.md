@@ -254,3 +254,20 @@ The app now uses `cloud/cloudflare-worker.js` on Cloudflare Workers instead of a
 - Direct media URLs (photos, direct audio/video links) are downloaded on the runner with a plain
   HTTP request (`is_direct` / `direct_ext` workflow inputs).
 - Update popup release notes should be kept to 3-4 short bullet points.
+
+## Anonymous install counter (`install-worker.js`)
+
+Separate Worker: `https://tanakosam-installs.gattarakesh.workers.dev` (baked into the APK
+as `BuildConfig.INSTALL_TRACKER_URL`; can be overridden with `-Ptanakosam.installTrackerUrl=...`).
+
+- The app creates a random UUID on first launch (`InstallTracker.kt`) and sends it once to
+  `POST /api/install` with the app version. No names, accounts, emails, phone numbers or
+  hardware IDs are sent.
+- Worker routes: `POST /api/install` (counts a new install ID, returns unique install count),
+  `GET /api/stats`, `GET /health`.
+- Storage: `InstallStore` Durable Object (`new_sqlite_classes`, one global instance) with
+  `installs` counter and `id:<uuid>` keys; count survives Worker restarts.
+- Settings → App updates shows "People using Tana Kosam" from `GET /api/stats`.
+- Deploy with `wrangler` or the Cloudflare API using a `durable_object_namespace` binding
+  named `INSTALLS` (class `InstallStore`) and migration `new_sqlite_classes`.
+- Checking stats: `curl https://tanakosam-installs.gattarakesh.workers.dev/api/stats`.

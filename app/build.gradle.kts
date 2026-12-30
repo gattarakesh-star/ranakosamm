@@ -16,8 +16,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 35
-        versionName = "1.17.7"
+        versionCode = 36
+        versionName = "1.17.8"
 
         val localProps = Properties().apply {
             val localFile = rootProject.file("local.properties")
@@ -35,6 +35,9 @@ android {
         val cloudApiKey = secretValue("tanakosam.cloudApiKey")
         buildConfigField("String", "CLOUD_WORKER_URL", "\"$cloudWorkerUrl\"")
         buildConfigField("String", "CLOUD_API_KEY", "\"$cloudApiKey\"")
+        val installTrackerUrl = secretValue("tanakosam.installTrackerUrl")
+            .ifBlank { "https://tanakosam-installs.gattarakesh.workers.dev" }
+        buildConfigField("String", "INSTALL_TRACKER_URL", "\"$installTrackerUrl\"")
 
         // Own Google OAuth "Desktop app" client for Drive sign-in (rclone uses its shared
         // client by default, which Google rate-limits). Stored in gitignored local.properties

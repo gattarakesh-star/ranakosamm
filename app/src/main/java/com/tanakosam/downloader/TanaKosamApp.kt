@@ -12,6 +12,7 @@ import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.engine.YtDlpEngineImpl
 import com.tanakosam.downloader.data.settings.AppIconManager
 import com.tanakosam.downloader.data.settings.SettingsRepository
+import com.tanakosam.downloader.data.stats.InstallTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -37,6 +38,9 @@ class TanaKosamApp : Application() {
         CloudManager.init(applicationContext)
         appScope.launch {
             DriveManager.refreshStatus()
+        }
+        appScope.launch {
+            InstallTracker.pingIfNeeded(applicationContext)
         }
         appScope.launch {
             val result = engine.initialize()

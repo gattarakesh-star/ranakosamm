@@ -71,6 +71,7 @@ import com.tanakosam.downloader.data.settings.AppIcon
 import com.tanakosam.downloader.data.settings.AppIconManager
 import com.tanakosam.downloader.data.settings.CustomAppIconManager
 import com.tanakosam.downloader.data.settings.SettingsRepository
+import com.tanakosam.downloader.data.stats.InstallTracker
 import kotlin.math.roundToInt
 import com.tanakosam.downloader.data.update.AppUpdateInfo
 import com.tanakosam.downloader.data.update.AppUpdateManager
@@ -116,6 +117,9 @@ fun SettingsScreen(
     var appCheckMessage by remember { mutableStateOf("") }
     var appCheckError by remember { mutableStateOf(false) }
     var showAppUpdateDialog by remember { mutableStateOf(false) }
+    var installCount by remember {
+        mutableStateOf<Int?>(InstallTracker.cachedInstallCount(context))
+    }
 
     val driveStatus by DriveManager.status.collectAsState()
     val driveAuth by DriveManager.auth.collectAsState()
@@ -127,6 +131,9 @@ fun SettingsScreen(
     LaunchedEffect(Unit) {
         aria2cReady = engine.isAria2cAvailable()
         DriveManager.refreshStatus()
+        installCount = withContext(Dispatchers.IO) {
+            InstallTracker.fetchInstallCount(context)
+        } ?: installCount
     }
 
     DisposableEffect(Unit) {
@@ -778,6 +785,41 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
+                    }
+                }
+
+                if (installCount != null) {
+                    SettingsDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "People using Tana Kosam",
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                "Anonymous install count • no personal data",
+                                fontSize = 12.sp,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.primaryContainer
+                        ) {
+                            Text(
+                                installCount.toString(),
+                                modifier = Modifier.padding(
+                                    horizontal = 12.dp,
+                                    vertical = 8.dp
+                                ),
+                                color = colors.primary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
                     }
                 }
 
