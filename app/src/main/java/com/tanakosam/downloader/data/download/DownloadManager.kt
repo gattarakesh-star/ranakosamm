@@ -373,7 +373,7 @@ object DownloadManager {
             // Print the destination file before each stream starts downloading. This marks
             // the exact moment a video+audio download moves from part 1 to part 2 so the
             // combined progress bar advances smoothly instead of guessing from percent drops.
-            request.addOption("--print", "before_dl:FILE:%(filepath)s")
+            request.addOption("--print", "before_dl:FILE:%(filename)s")
             // "--print" implies quiet mode, which hides all download progress lines unless
             // "--progress" is also passed. Without it the UI stays at 0% until completion.
             request.addOption("--progress")
