@@ -971,10 +971,19 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
 
         // Audio-only options: MP3 (converted), M4A (original AAC when available, else
         // converted) and Opus (original if an Opus stream exists, else converted).
-        if (bestAudio != null) {
-            val (size, estimated) = audioOutputSize(bestAudio, durationSec, "mp3")
+        // Some sites (xHamster, many HLS-only pages) expose only muxed video+audio streams.
+        // In that case use the smallest muxed stream as the audio source so MP3/M4A/Opus
+        // options are still available.
+        val combinedAudioFallback = if (bestAudio == null) pickCombinedAudioSource(combinedLike) else null
+        val audioSource = bestAudio ?: combinedAudioFallback
+        if (audioSource != null) {
+            val (size, estimated) = if (combinedAudioFallback != null) {
+                estimatedConvertedAudioSize(durationSec, "mp3")
+            } else {
+                audioOutputSize(audioSource, durationSec, "mp3")
+            }
             options += FormatOption(
-                formatId = "audiomp3:${bestAudio.formatId}",
+                formatId = "audiomp3:${audioSource.formatId}",
                 label = "Audio only • MP3",
                 ext = "mp3",
                 height = null,
@@ -986,12 +995,17 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 sizeIsEstimate = estimated
             )
         }
-        val m4aSource = bestAacAudio ?: bestAudio
+        val m4aSource = bestAacAudio ?: bestAudio ?: combinedAudioFallback
         if (m4aSource != null) {
-            val (size, estimated) = audioOutputSize(m4aSource, durationSec, "m4a")
+            val fromCombined = bestAudio == null
+            val (size, estimated) = if (fromCombined) {
+                estimatedConvertedAudioSize(durationSec, "m4a")
+            } else {
+                audioOutputSize(m4aSource, durationSec, "m4a")
+            }
             options += FormatOption(
                 formatId = "audiom4a:${m4aSource.formatId}",
-                label = "Audio only • M4A" + if (bestAacAudio != null) " (original)" else "",
+                label = "Audio only • M4A" + if (bestAacAudio != null || (fromCombined && isAacCodec(m4aSource.acodec))) " (original)" else "",
                 ext = "m4a",
                 height = null,
                 vcodec = null,
@@ -1002,13 +1016,14 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 sizeIsEstimate = estimated
             )
         }
-        val opusSource = bestOpusAudio ?: bestAudio
+        val opusSource = bestOpusAudio ?: bestAudio ?: combinedAudioFallback
         if (opusSource != null) {
+            val fromCombined = bestAudio == null
             val isOriginal = bestOpusAudio != null
-            val (size, estimated) = if (isOriginal) {
-                rawSize(opusSource, durationSec)
-            } else {
-                audioOutputSize(opusSource, durationSec, "opus")
+            val (size, estimated) = when {
+                isOriginal -> rawSize(opusSource, durationSec)
+                fromCombined -> estimatedConvertedAudioSize(durationSec, "opus")
+                else -> audioOutputSize(opusSource, durationSec, "opus")
             }
             options += FormatOption(
                 formatId = "audioopus:${opusSource.formatId}",
@@ -1222,6 +1237,9 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 fid.startsWith("audiomp3:") -> return@forEachIndexed
                 fid.startsWith("audiom4a:") -> {
                     val src = byId[fid.removePrefix("audiom4a:")] ?: return@forEachIndexed
+                    // A muxed stream used only as an audio source must keep the audio-size
+                    // estimate; probing it would count the video bytes too.
+                    if (codecValue(src.vcodec) != null) return@forEachIndexed
                     // Only exact when the source already is AAC (remux); otherwise it is an estimate.
                     if (!isAacCodec(src.acodec)) return@forEachIndexed
                     if (src.fileSize > 0L || canProbe(src)) plans += Plan(index, listOf(src))
@@ -1229,6 +1247,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 }
                 fid.startsWith("audioopus:") -> {
                     val src = byId[fid.removePrefix("audioopus:")] ?: return@forEachIndexed
+                    if (codecValue(src.vcodec) != null) return@forEachIndexed
                     if (!isOpusCodec(src)) return@forEachIndexed
                     if (src.fileSize > 0L || canProbe(src)) plans += Plan(index, listOf(src))
                     return@forEachIndexed
@@ -1575,6 +1594,27 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                 .thenBy { codecScore(it.vcodec) }
                 .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
         )
+
+    /** Smallest muxed (video+audio) stream, used for audio extraction when no audio-only stream exists. */
+    private fun pickCombinedAudioSource(candidates: List<VideoFormat>): VideoFormat? =
+        candidates.filter { isCombinedFormat(it) || isLooseFormat(it) }
+            .minWithOrNull(
+                compareBy<VideoFormat> { if (it.tbr > 0) 0 else 1 }
+                    .thenBy { it.tbr }
+                    .thenBy { if (it.fileSize > 0) it.fileSize else it.fileSizeApproximate }
+            )
+
+    /** Typical converted-audio size estimate for an audio track extracted from a muxed stream. */
+    private fun estimatedConvertedAudioSize(durationSec: Long?, target: String): Pair<Long?, Boolean> {
+        if (durationSec == null || durationSec <= 0) return null to true
+        val kbps = when (target) {
+            "mp3" -> 245L
+            "m4a" -> 128L
+            "opus" -> 128L
+            else -> 192L
+        }
+        return ((kbps * 1000L / 8L * durationSec) to true)
+    }
 
     private fun rawSize(f: VideoFormat, durationSec: Long?): Pair<Long?, Boolean> {
         if (f.fileSize > 0L) return f.fileSize to false
