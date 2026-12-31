@@ -30,6 +30,15 @@ interface YtDlpEngine {
         processId: String,
         onLine: (String) -> Unit
     ): Result<Int> = Result.failure(UnsupportedOperationException("ffmpeg is not available"))
+    /**
+     * Runs the bundled aria2c binary directly for multi-connection native downloads.
+     * Returns the process exit code, or a failure when aria2c exits non-zero / is unavailable.
+     */
+    suspend fun runAria2c(
+        args: List<String>,
+        processId: String,
+        onLine: (String) -> Unit
+    ): Result<Int> = Result.failure(UnsupportedOperationException("aria2c is not available"))
     fun cancel(processId: String): Boolean
     fun isInitialized(): Boolean
     fun isAria2cAvailable(): Boolean = false

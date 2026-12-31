@@ -49,6 +49,11 @@ object DownloadManager {
     private const val DIRECT_UA =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/120.0 Mobile Safari/537.36"
+    private val ANSI_ESCAPE_REGEX = Regex("\\x1B\\[[0-9;]*[A-Za-z]")
+    // aria2c summary: "[#e32f1e 96MiB/614MiB(15%) CN:16 DL:52MiB ETA:9s]"
+    private val ARIA2C_SUMMARY_REGEX = Regex(
+        """\[#[0-9A-Za-z]+\s+([0-9.]+)\s*([KMGT]?)i?B/([0-9.]+)\s*([KMGT]?)i?B\(([0-9.]+)%\)\s+CN:\d+\s+DL:([0-9.]+)\s*([KMGT]?)i?B"""
+    )
     const val THUMBNAIL_FORMAT_ID = "thumbnail"
     private const val IMAGE_FORMAT_PREFIX = "image:"
     private const val IMAGES_FORMAT_PREFIX = "images:"
@@ -1097,9 +1102,10 @@ object DownloadManager {
         val aName = "a_${id}.part"
         dir.listFiles()?.forEach { file ->
             if (!file.isFile) return@forEach
-            val belongs = file.name == vName || file.name == aName || file.name.startsWith("out_${id}.")
+            val isPart = file.name.startsWith(vName) || file.name.startsWith(aName)
+            val belongs = isPart || file.name.startsWith("out_${id}.")
             if (!belongs) return@forEach
-            if (keepParts && (file.name == vName || file.name == aName)) return@forEach
+            if (keepParts && isPart) return@forEach
             runCatching { file.delete() }
         }
     }
@@ -1324,6 +1330,9 @@ object DownloadManager {
         val ua = task.mediaUserAgent?.takeIf { it.isNotBlank() } ?: DIRECT_UA
         val args = mutableListOf(
             "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+            // Fetch HLS segments over multiple connections when possible; single-connection
+            // sequential segment downloads are much slower on throttled CDNs.
+            "-http_multiple", "1", "-http_persistent", "1",
             "-user_agent", ua
         )
         if (task.url.startsWith("http://", ignoreCase = true) || task.url.startsWith("https://", ignoreCase = true)) {
@@ -1453,7 +1462,152 @@ object DownloadManager {
         }
     }
 
-    private fun fetchPreparedPart(
+    private suspend fun fetchPreparedPart(
+        taskId: String,
+        task: DownloadTask,
+        urlStr: String,
+        dest: File,
+        progressBase: Float,
+        progressSpan: Float,
+        stageLabel: String,
+        userAgent: String
+    ) {
+        dest.parentFile?.mkdirs()
+        val ariaResult = runCatching {
+            fetchPreparedPartAria2c(
+                taskId, task, urlStr, dest, progressBase, progressSpan, stageLabel, userAgent
+            )
+        }
+        if (ariaResult.isSuccess) {
+            markPreparedPartDone(taskId, progressBase, progressSpan, stageLabel)
+            return
+        }
+        val ariaError = ariaResult.exceptionOrNull()
+        when (taskStatus(taskId)) {
+            DownloadStatus.CANCELED -> throw RuntimeException("Canceled")
+            DownloadStatus.PAUSED -> throw RuntimeException("Paused")
+            else -> Unit
+        }
+        Log.w(TAG, "aria2c part download failed, retrying with HTTP: ${ariaError?.message}")
+        runCatching { dest.delete() }
+        runCatching { File(dest.absolutePath + ".aria2").delete() }
+        fetchPreparedPartHttp(
+            taskId, task, urlStr, dest, progressBase, progressSpan, stageLabel, userAgent
+        )
+        markPreparedPartDone(taskId, progressBase, progressSpan, stageLabel)
+    }
+
+    private fun markPreparedPartDone(
+        taskId: String,
+        progressBase: Float,
+        progressSpan: Float,
+        stageLabel: String
+    ) {
+        val end = (progressBase + progressSpan).coerceIn(0f, 99f)
+        update(taskId) { t ->
+            if (t.status == DownloadStatus.RUNNING && t.progress < end) {
+                t.copy(progress = end, speed = "", eta = "", downloadedText = stageLabel)
+            } else {
+                t
+            }
+        }
+    }
+
+    /**
+     * Downloads one prepared stream with the bundled aria2c using many parallel range
+     * connections. googlevideo-style CDNs throttle a single connection to well under 1 MB/s,
+     * while 16 connections saturate the link (this is what the yt-dlp path used before).
+     * Partial progress and aria2c's .aria2 control file are kept on pause so Range resume is
+     * safe; a partial file without its control file is discarded and restarted.
+     */
+    private suspend fun fetchPreparedPartAria2c(
+        taskId: String,
+        task: DownloadTask,
+        urlStr: String,
+        dest: File,
+        progressBase: Float,
+        progressSpan: Float,
+        stageLabel: String,
+        userAgent: String
+    ) {
+        val ctrl = File(dest.absolutePath + ".aria2")
+        if (dest.exists() && !ctrl.exists()) {
+            runCatching { dest.delete() }
+        }
+        val args = ArrayList<String>()
+        args += "--no-conf=true"
+        args += "--summary-interval=1"
+        args += "--show-console-readout=false"
+        args += "--console-log-level=warn"
+        args += "--max-connection-per-server=16"
+        args += "--split=16"
+        args += "--min-split-size=1M"
+        args += "--file-allocation=none"
+        args += "--allow-overwrite=true"
+        args += "--auto-file-renaming=false"
+        args += "--continue=true"
+        args += "--retry-wait=2"
+        args += "--max-tries=5"
+        args += "--timeout=30"
+        args += "--connect-timeout=20"
+        args += "--user-agent=$userAgent"
+        if (task.url.startsWith("http://", ignoreCase = true) ||
+            task.url.startsWith("https://", ignoreCase = true)
+        ) {
+            args += "--referer=${task.url}"
+        }
+        val cert = File(
+            File(TanaKosamApp.instance.noBackupFilesDir, "youtubedl-android/packages/python"),
+            "usr/etc/tls/cert.pem"
+        )
+        if (cert.exists()) args += "--ca-certificate=${cert.absolutePath}"
+        args += "-d"
+        args += dest.parentFile?.absolutePath ?: "."
+        args += "-o"
+        args += dest.name
+        args += urlStr
+
+        val result = TanaKosamApp.instance.engine.runAria2c(args, taskId) { rawLine ->
+            val line = rawLine.replace(ANSI_ESCAPE_REGEX, "")
+            when (taskStatus(taskId)) {
+                DownloadStatus.CANCELED -> throw RuntimeException("Canceled")
+                DownloadStatus.PAUSED -> throw RuntimeException("Paused")
+                else -> Unit
+            }
+            if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+                update(taskId) { t ->
+                    if (t.status == DownloadStatus.RUNNING) {
+                        t.copy(status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = "")
+                    } else t
+                }
+                throw RuntimeException("Paused")
+            }
+            val m = ARIA2C_SUMMARY_REGEX.find(line) ?: return@runAria2c
+            val done = parseAria2cBytes(m.groupValues[1], m.groupValues[2])
+            val total = parseAria2cBytes(m.groupValues[3], m.groupValues[4])
+            val speedBps = parseAria2cBytes(m.groupValues[6], m.groupValues[7]).toDouble()
+            updatePreparedPart(
+                taskId, progressBase, progressSpan, done, total, speedBps, stageLabel
+            )
+        }
+        result.getOrThrow()
+        if (!dest.exists() || dest.length() <= 0L) throw RuntimeException("Downloaded file is empty")
+        runCatching { ctrl.delete() }
+    }
+
+    private fun parseAria2cBytes(num: String, unit: String): Long {
+        val n = num.toDoubleOrNull() ?: return 0L
+        val mult = when (unit.uppercase(Locale.US)) {
+            "K" -> 1024.0
+            "M" -> 1024.0 * 1024
+            "G" -> 1024.0 * 1024 * 1024
+            "T" -> 1024.0 * 1024 * 1024 * 1024
+            else -> 1.0
+        }
+        return (n * mult).toLong().coerceAtLeast(0L)
+    }
+
+    private fun fetchPreparedPartHttp(
         taskId: String,
         task: DownloadTask,
         urlStr: String,

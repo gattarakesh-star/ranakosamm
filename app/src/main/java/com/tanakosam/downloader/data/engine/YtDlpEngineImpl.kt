@@ -44,7 +44,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private val jsRuntimeFile: File = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so")
     private val sniffer = StreamSniffer(cookiesFile)
     private val youTubeFast = YouTubeFastAnalyzer(appContext)
-    private val ffmpegProcesses = ConcurrentHashMap<String, Process>()
+    private val toolProcesses = ConcurrentHashMap<String, Process>()
 
     private data class CachedMeta(val at: Long, val meta: VideoMeta)
 
@@ -757,12 +757,31 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         args: List<String>,
         processId: String,
         onLine: (String) -> Unit
+    ): Result<Int> = runBundledTool("libffmpeg.so", "ffmpeg", args, processId, onLine)
+
+    override suspend fun runAria2c(
+        args: List<String>,
+        processId: String,
+        onLine: (String) -> Unit
+    ): Result<Int> = runBundledTool("libaria2c.so", "aria2c", args, processId, onLine)
+
+    /**
+     * Runs a bundled native tool (ffmpeg / aria2c) with the same library and certificate
+     * environment that youtubedl-android sets up. Bundled gnutls has no Android system trust
+     * store, so SSL_CERT_FILE points at the bundled CA bundle.
+     */
+    private suspend fun runBundledTool(
+        binaryName: String,
+        label: String,
+        args: List<String>,
+        processId: String,
+        onLine: (String) -> Unit
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             ensureCoreInitialized()
             ensureDownloadTools()
-            val binary = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-            if (!binary.exists()) throw RuntimeException("ffmpeg is not available")
+            val binary = File(appContext.applicationInfo.nativeLibraryDir, binaryName)
+            if (!binary.exists()) throw RuntimeException("$label is not available")
             val pkgRoot = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
             val pythonDir = File(pkgRoot, "python")
             val ffmpegDir = File(pkgRoot, "ffmpeg")
@@ -780,7 +799,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             env["TMPDIR"] = appContext.cacheDir.absolutePath
             pb.redirectErrorStream(true)
             val proc = pb.start()
-            ffmpegProcesses[processId] = proc
+            toolProcesses[processId] = proc
             try {
                 proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     while (true) {
@@ -789,30 +808,36 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                     }
                 }
                 val code = proc.waitFor()
-                if (code != 0) throw RuntimeException("ffmpeg failed ($code)")
+                if (code != 0) throw RuntimeException("$label failed ($code)")
                 code
             } catch (t: Throwable) {
-                runCatching { proc.destroy() }
+                runCatching {
+                    proc.destroy()
+                    // Give aria2c a moment to flush its .aria2 resume control file.
+                    if (!proc.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        proc.destroyForcibly()
+                    }
+                }
                 throw t
             } finally {
-                ffmpegProcesses.remove(processId, proc)
+                toolProcesses.remove(processId, proc)
             }
         }.onFailure {
-            Log.w(TAG, "ffmpeg run failed for $processId: ${it.message}")
+            Log.w(TAG, "$label run failed for $processId: ${it.message}")
         }
     }
 
     override fun cancel(processId: String): Boolean {
-        var cancelledFfmpeg = false
-        ffmpegProcesses.remove(processId)?.let { proc ->
+        var cancelledTool = false
+        toolProcesses.remove(processId)?.let { proc ->
             runCatching { proc.destroy() }
-            cancelledFfmpeg = true
+            cancelledTool = true
         }
         val cancelledYtDlp = runCatching {
             YoutubeDL.getInstance().destroyProcessById(processId)
             true
         }.getOrElse { false }
-        return cancelledYtDlp || cancelledFfmpeg
+        return cancelledYtDlp || cancelledTool
     }
 
     override fun setCookies(content: String): Result<Unit> = runCatching {
