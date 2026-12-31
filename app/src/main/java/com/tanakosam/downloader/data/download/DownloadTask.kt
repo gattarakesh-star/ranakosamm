@@ -19,6 +19,16 @@ data class DownloadTask(
     val outputPath: String? = null,
     val error: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
+    // Transient fast-download info from the selected FormatOption (not persisted): lets
+    // supported sites download directly without starting yt-dlp. Retried tasks after an app
+    // restart fall back to the regular yt-dlp path.
+    val mediaUrl: String? = null,
+    val mediaAudioUrl: String? = null,
+    val mediaIsHls: Boolean = false,
+    val mediaUserAgent: String? = null,
+    val mediaSourceCodec: String? = null,
+    val mediaExt: String? = null,
+    val durationSeconds: Long? = null,
     // Cloud (GitHub Actions / Oracle worker) jobs keep these extra fields in prefs only.
     val isCloud: Boolean = false,
     val cloudJobId: String? = null,

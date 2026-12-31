@@ -81,8 +81,8 @@ fun DownloadsScreen(onBack: () -> Unit) {
         }
     }
 
-    // After a local "Download now" finishes, offer Upload to Drive. This local upload uses
-    // the user's own internet (Wi-Fi or mobile data), not GitHub's servers.
+    // After a local "Download now" finishes, show a simple completion message. Upload to
+    // Drive stays available from the completed download card.
     var completionPromptTask by remember { mutableStateOf<DownloadTask?>(null) }
     val wasActive = remember { mutableSetOf<String>() }
     val promptedIds = remember { mutableSetOf<String>() }
@@ -287,28 +287,11 @@ fun DownloadsScreen(onBack: () -> Unit) {
             onDismissRequest = { completionPromptTask = null },
             title = { Text("Download complete") },
             text = {
-                Text(
-                    "Upload \"${task.title}\" to Google Drive?\n\nThis upload uses your own internet (Wi-Fi or mobile data)."
-                )
+                Text("\"${task.title}\" is saved on your device.")
             },
             confirmButton = {
                 TextButton(onClick = { completionPromptTask = null }) {
                     Text("Done")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    completionPromptTask = null
-                    task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
-                        requestDriveUpload(task.id, path, allowMetered = true)
-                    }
-                }) {
-                    Icon(
-                        Icons.Default.CloudUpload,
-                        contentDescription = null
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text("Upload to Drive")
                 }
             }
         )

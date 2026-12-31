@@ -20,6 +20,16 @@ interface YtDlpEngine {
         processId: String,
         onProgress: (DownloadProgress) -> Unit
     ): Result<String>
+    /**
+     * Runs the bundled ffmpeg binary directly (for native fast downloads and merging
+     * already-downloaded streams without starting yt-dlp's Python runtime). Returns the
+     * process exit code, or a failure when ffmpeg exits non-zero / is unavailable.
+     */
+    suspend fun runFfmpeg(
+        args: List<String>,
+        processId: String,
+        onLine: (String) -> Unit
+    ): Result<Int> = Result.failure(UnsupportedOperationException("ffmpeg is not available"))
     fun cancel(processId: String): Boolean
     fun isInitialized(): Boolean
     fun isAria2cAvailable(): Boolean = false

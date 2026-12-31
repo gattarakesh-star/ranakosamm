@@ -80,6 +80,12 @@ object DownloadManager {
     )
     private val progressTrackers = ConcurrentHashMap<String, ProgressTracker>()
 
+    private sealed class PreparedOutcome {
+        data class Completed(val path: String) : PreparedOutcome()
+        object Fallback : PreparedOutcome()
+        object Stopped : PreparedOutcome()
+    }
+
     private lateinit var db: AppDatabase
     private var dbReady = false
 
@@ -152,7 +158,14 @@ object DownloadManager {
         formatLabel: String,
         isAudioOnly: Boolean,
         audioFormat: String? = null,
-        uploadToDrive: Boolean = false
+        uploadToDrive: Boolean = false,
+        mediaUrl: String? = null,
+        mediaAudioUrl: String? = null,
+        mediaIsHls: Boolean = false,
+        mediaUserAgent: String? = null,
+        mediaSourceCodec: String? = null,
+        mediaExt: String? = null,
+        durationSeconds: Long? = null
     ): DownloadTask {
         if (!dbReady) init(context)
         val task = DownloadTask(
@@ -163,7 +176,14 @@ object DownloadManager {
             formatId = formatId,
             formatLabel = formatLabel,
             isAudioOnly = isAudioOnly,
-            audioFormat = audioFormat
+            audioFormat = audioFormat,
+            mediaUrl = mediaUrl,
+            mediaAudioUrl = mediaAudioUrl,
+            mediaIsHls = mediaIsHls,
+            mediaUserAgent = mediaUserAgent,
+            mediaSourceCodec = mediaSourceCodec,
+            mediaExt = mediaExt,
+            durationSeconds = durationSeconds
         )
         if (uploadToDrive) autoDriveUploadIds.add(task.id)
         _tasks.update { listOf(task) + it }
@@ -240,6 +260,7 @@ object DownloadManager {
                     File(File(TanaKosamApp.instance.cacheDir, "direct"), "dl_${taskId}.part").delete()
                 }
             }
+            runCatching { cleanupPreparedTemp(TanaKosamApp.instance, task, keepParts = false) }
             update(taskId) {
                 it.copy(
                     status = DownloadStatus.CANCELED,
@@ -337,6 +358,39 @@ object DownloadManager {
                 update(taskId) { it.copy(downloadedText = "Downloading file…") }
                 runDirectDownload(context, taskId, current)
                 return@withPermit
+            }
+            if (!current.mediaUrl.isNullOrBlank()) {
+                update(taskId) {
+                    it.copy(downloadedText = if (current.isAudioOnly) "Starting audio download…" else "Starting video download…")
+                }
+                when (val outcome = runPreparedDownload(context, taskId, current)) {
+                    is PreparedOutcome.Completed -> {
+                        update(taskId) {
+                            it.copy(
+                                status = DownloadStatus.COMPLETED,
+                                progress = 100f,
+                                outputPath = outcome.path,
+                                error = null,
+                                speed = "",
+                                eta = "",
+                                downloadedText = ""
+                            )
+                        }
+                        triggerAutoDriveUpload(taskId, outcome.path)
+                        return@withPermit
+                    }
+                    PreparedOutcome.Stopped -> return@withPermit
+                    PreparedOutcome.Fallback -> {
+                        val statusNow = _tasks.value.find { it.id == taskId }?.status
+                        if (statusNow == DownloadStatus.CANCELED || statusNow == DownloadStatus.PAUSED) {
+                            return@withPermit
+                        }
+                        progressTrackers.remove(taskId)
+                        update(taskId) {
+                            it.copy(progress = 0f, speed = "", eta = "", downloadedText = "")
+                        }
+                    }
+                }
             }
 
             update(taskId) {
@@ -461,6 +515,7 @@ object DownloadManager {
         }
         if (!task.isCloud) {
             cleanupPartialFiles(context, task)
+            runCatching { cleanupPreparedTemp(context, task, keepParts = false) }
         }
         autoDriveUploadIds.remove(taskId)
         _tasks.update { list -> list.filter { it.id != taskId } }
@@ -1016,6 +1071,559 @@ object DownloadManager {
                 }
             }
         )
+    }
+
+    // ---- Fast native downloads using direct URLs captured during analysis ----------
+
+    private fun taskStatus(taskId: String): DownloadStatus? =
+        _tasks.value.find { it.id == taskId }?.status
+
+    private fun ensurePreparedActive(taskId: String) {
+        when (taskStatus(taskId)) {
+            DownloadStatus.CANCELED -> throw RuntimeException("Canceled")
+            DownloadStatus.PAUSED -> throw RuntimeException("Paused")
+            else -> Unit
+        }
+    }
+
+    private fun preparedTempDir(context: Context, audio: Boolean): File =
+        File(getOutputDir(context, audio), ".prepared").apply { mkdirs() }
+
+    private fun cleanupPreparedTemp(context: Context, task: DownloadTask, keepParts: Boolean) {
+        val dir = File(getOutputDir(context, task.isAudioOnly), ".prepared")
+        if (!dir.exists()) return
+        val id = task.id
+        val vName = "v_${id}.part"
+        val aName = "a_${id}.part"
+        dir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val belongs = file.name == vName || file.name == aName || file.name.startsWith("out_${id}.")
+            if (!belongs) return@forEach
+            if (keepParts && (file.name == vName || file.name == aName)) return@forEach
+            runCatching { file.delete() }
+        }
+    }
+
+    private suspend fun runPreparedDownload(
+        context: Context,
+        taskId: String,
+        task: DownloadTask
+    ): PreparedOutcome = withContext(Dispatchers.IO) {
+        try {
+            val path = if (task.mediaIsHls) {
+                downloadPreparedHls(context, taskId, task)
+            } else {
+                downloadPreparedHttp(context, taskId, task)
+            }
+            val st = taskStatus(taskId)
+            if (st != DownloadStatus.RUNNING) {
+                cleanupPreparedTemp(context, task, keepParts = st == DownloadStatus.PAUSED)
+                return@withContext PreparedOutcome.Stopped
+            }
+            cleanupPreparedTemp(context, task, keepParts = false)
+            PreparedOutcome.Completed(path)
+        } catch (t: Throwable) {
+            val st = taskStatus(taskId)
+            if (st == DownloadStatus.PAUSED || st == DownloadStatus.CANCELED) {
+                cleanupPreparedTemp(context, task, keepParts = st == DownloadStatus.PAUSED)
+                PreparedOutcome.Stopped
+            } else {
+                Log.w(TAG, "Fast download failed, falling back to yt-dlp: ${t.message}")
+                cleanupPreparedTemp(context, task, keepParts = false)
+                PreparedOutcome.Fallback
+            }
+        }
+    }
+
+    private suspend fun downloadPreparedHttp(
+        context: Context,
+        taskId: String,
+        task: DownloadTask
+    ): String {
+        val outDir = getOutputDir(context, task.isAudioOnly).apply { mkdirs() }
+        val prepDir = preparedTempDir(context, task.isAudioOnly)
+        val mediaUrl = task.mediaUrl?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: throw RuntimeException("Invalid media link")
+        val fid = task.formatId.orEmpty()
+        val ua = task.mediaUserAgent?.takeIf { it.isNotBlank() } ?: DIRECT_UA
+        val isAudio = task.isAudioOnly || fid.startsWith("audiomp3:") ||
+            fid.startsWith("audiom4a:") || fid.startsWith("audioopus:") || fid.startsWith("audio:")
+
+        if (isAudio) {
+            val src = File(prepDir, "a_${taskId}.part")
+            fetchPreparedPart(taskId, task, mediaUrl, src, 0f, 55f, "Downloading audio…", ua)
+            ensurePreparedActive(taskId)
+            val ext = resolvePreparedAudioExt(task, fid)
+            val out = File(prepDir, "out_${taskId}.$ext")
+            val args = buildAudioConvertArgs(src, out, ext, task.mediaSourceCodec)
+            runFfmpegWithProgress(taskId, task, args, out, 55f, 44f, "Converting audio…")
+            ensurePreparedActive(taskId)
+            return finalizePreparedAudio(context, outDir, out, task)
+        }
+
+        val audioUrl = task.mediaAudioUrl?.takeIf { it.isNotBlank() }
+        if (audioUrl != null) {
+            val videoPart = File(prepDir, "v_${taskId}.part")
+            val audioPart = File(prepDir, "a_${taskId}.part")
+            update(taskId) { it.copy(downloadedText = "Downloading video…", speed = "", eta = "") }
+            fetchPreparedPart(taskId, task, mediaUrl, videoPart, 0f, 49.5f, "Downloading video…", ua)
+            ensurePreparedActive(taskId)
+            fetchPreparedPart(taskId, task, audioUrl, audioPart, 49.5f, 49.5f, "Downloading audio…", ua)
+            ensurePreparedActive(taskId)
+            val ext = resolvePreparedVideoExt(task, fid)
+            val out = File(prepDir, "out_${taskId}.$ext")
+            val args = buildMergeArgs(videoPart, audioPart, out, fid, ext)
+            runFfmpegWithProgress(taskId, task, args, out, 99f, 1f, mergeStageLabel(task))
+            ensurePreparedActive(taskId)
+            return finalizePreparedVideo(context, outDir, out, task)
+        }
+
+        // Single combined HTTP stream (for example YouTube's 360p MP4 format 18).
+        val videoPart = File(prepDir, "v_${taskId}.part")
+        update(taskId) { it.copy(downloadedText = "Downloading video…", speed = "", eta = "") }
+        fetchPreparedPart(taskId, task, mediaUrl, videoPart, 0f, 99f, "Downloading video…", ua)
+        ensurePreparedActive(taskId)
+        val ext = resolvePreparedVideoExt(task, fid)
+        val out = File(prepDir, "out_${taskId}.$ext")
+        if (!videoPart.renameTo(out)) {
+            videoPart.copyTo(out, overwrite = true)
+            videoPart.delete()
+        }
+        return finalizePreparedVideo(context, outDir, out, task)
+    }
+
+    private suspend fun downloadPreparedHls(
+        context: Context,
+        taskId: String,
+        task: DownloadTask
+    ): String {
+        val outDir = getOutputDir(context, task.isAudioOnly).apply { mkdirs() }
+        val prepDir = preparedTempDir(context, task.isAudioOnly)
+        val mediaUrl = task.mediaUrl?.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: throw RuntimeException("Invalid media link")
+        val fid = task.formatId.orEmpty()
+        val isAudio = task.isAudioOnly || fid.startsWith("audiomp3:") ||
+            fid.startsWith("audiom4a:") || fid.startsWith("audioopus:") || fid.startsWith("audio:")
+        val ext = if (isAudio) resolvePreparedAudioExt(task, fid) else resolvePreparedVideoExt(task, fid)
+        val out = File(prepDir, "out_${taskId}.$ext")
+        val toast = if (isAudio) "Downloading audio…" else "Downloading video…"
+        val args = buildHlsArgs(task, mediaUrl, out, ext, isAudio)
+        runFfmpegWithProgress(taskId, task, args, out, 0f, 99f, toast)
+        ensurePreparedActive(taskId)
+        return if (isAudio) finalizePreparedAudio(context, outDir, out, task)
+        else finalizePreparedVideo(context, outDir, out, task)
+    }
+
+    private fun resolvePreparedVideoExt(task: DownloadTask, fid: String): String {
+        val allowed = setOf("mp4", "webm", "mkv", "mov", "m4v", "3gp")
+        val raw = task.mediaExt?.trim()?.lowercase(Locale.US)
+        if (raw != null && raw in allowed) return raw
+        return if (fid.startsWith("mergewebm:")) "webm" else "mp4"
+    }
+
+    private fun resolvePreparedAudioExt(task: DownloadTask, fid: String): String {
+        val allowed = setOf("mp3", "m4a", "opus", "wav", "ogg", "aac")
+        val raw = task.mediaExt?.trim()?.lowercase(Locale.US)
+        if (raw != null && raw in allowed) return raw
+        return when {
+            fid.startsWith("audiomp3:") -> "mp3"
+            fid.startsWith("audiom4a:") -> "m4a"
+            fid.startsWith("audioopus:") -> "opus"
+            else -> when (task.audioFormat?.lowercase(Locale.US)) {
+                "m4a" -> "m4a"
+                "opus" -> "opus"
+                "wav" -> "wav"
+                "ogg" -> "ogg"
+                "aac" -> "aac"
+                else -> "mp3"
+            }
+        }
+    }
+
+    private fun isAacCodec(codec: String?): Boolean {
+        val c = codec?.lowercase(Locale.US) ?: return false
+        return c.contains("mp4a") || c.contains("aac")
+    }
+
+    private fun isOpusCodec(codec: String?): Boolean {
+        val c = codec?.lowercase(Locale.US) ?: return false
+        return c.contains("opus")
+    }
+
+    private fun audioCodecArgs(ext: String, sourceCodec: String?): List<String> {
+        return when (ext.lowercase(Locale.US)) {
+            "mp3" -> listOf("-c:a", "libmp3lame", "-q:a", "0")
+            "m4a", "mp4", "aac", "m4b" -> if (isAacCodec(sourceCodec)) {
+                listOf("-c:a", "copy")
+            } else {
+                listOf("-c:a", "aac", "-b:a", "192k")
+            }
+            "opus", "ogg" -> if (isOpusCodec(sourceCodec)) {
+                listOf("-c:a", "copy")
+            } else {
+                listOf("-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2")
+            }
+            "wav" -> listOf("-c:a", "pcm_s16le")
+            else -> listOf("-c:a", "copy")
+        }
+    }
+
+    private fun buildAudioConvertArgs(
+        src: File,
+        out: File,
+        ext: String,
+        sourceCodec: String?
+    ): List<String> {
+        val args = mutableListOf(
+            "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+            "-i", src.absolutePath, "-vn", "-map", "0:a:0"
+        )
+        args += audioCodecArgs(ext, sourceCodec)
+        if (ext == "m4a" || ext == "mp4" || ext == "aac" || ext == "m4b") {
+            args += listOf("-movflags", "+faststart")
+        }
+        args += out.absolutePath
+        return args
+    }
+
+    private fun buildMergeArgs(
+        video: File,
+        audio: File,
+        out: File,
+        fid: String,
+        ext: String
+    ): List<String> {
+        val args = mutableListOf(
+            "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+            "-i", video.absolutePath, "-i", audio.absolutePath,
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"
+        )
+        args += when {
+            fid.startsWith("mergemp3:") ->
+                listOf("-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2")
+            fid.startsWith("mergeopust:") ->
+                listOf("-c:a", "libopus", "-b:a", "160k", "-ar", "48000", "-ac", "2")
+            else -> listOf("-c:a", "copy")
+        }
+        if (ext == "mp4" || ext == "mov" || ext == "m4v") {
+            args += listOf("-movflags", "+faststart")
+        }
+        args += out.absolutePath
+        return args
+    }
+
+    private fun buildHlsArgs(
+        task: DownloadTask,
+        mediaUrl: String,
+        out: File,
+        ext: String,
+        isAudio: Boolean
+    ): List<String> {
+        val ua = task.mediaUserAgent?.takeIf { it.isNotBlank() } ?: DIRECT_UA
+        val args = mutableListOf(
+            "-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1",
+            "-user_agent", ua
+        )
+        if (task.url.startsWith("http://", ignoreCase = true) || task.url.startsWith("https://", ignoreCase = true)) {
+            args += listOf("-referer", task.url)
+        }
+        val cert = File(
+            File(TanaKosamApp.instance.noBackupFilesDir, "youtubedl-android/packages/python"),
+            "usr/etc/tls/cert.pem"
+        )
+        if (cert.exists()) args += listOf("-ca_file", cert.absolutePath)
+        args += listOf("-i", mediaUrl)
+        if (isAudio) {
+            args += listOf("-vn", "-map", "0:a:0")
+            args += audioCodecArgs(ext, task.mediaSourceCodec)
+            if (ext == "m4a" || ext == "mp4" || ext == "aac" || ext == "m4b") {
+                args += listOf("-movflags", "+faststart")
+            }
+        } else {
+            args += listOf("-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy")
+            if (ext == "mp4" || ext == "mov" || ext == "m4v") {
+                args += listOf("-movflags", "+faststart")
+            }
+        }
+        args += out.absolutePath
+        return args
+    }
+
+    private suspend fun runFfmpegWithProgress(
+        taskId: String,
+        task: DownloadTask,
+        args: List<String>,
+        out: File,
+        progressBase: Float,
+        progressSpan: Float,
+        stageLabel: String
+    ) {
+        val durationSec = task.durationSeconds?.takeIf { it > 0 }
+        val endUs = durationSec?.let { it * 1_000_000L }
+        update(taskId) { t ->
+            if (t.status == DownloadStatus.CANCELED || t.status == DownloadStatus.PAUSED) t
+            else t.copy(
+                progress = progressBase.coerceIn(0f, 99f),
+                speed = "",
+                eta = "",
+                downloadedText = stageLabel
+            )
+        }
+        var lastUpdate = 0L
+        val result = TanaKosamApp.instance.engine.runFfmpeg(args, taskId) { line ->
+            val current = _tasks.value.find { it.id == taskId }
+            when (current?.status) {
+                DownloadStatus.CANCELED -> throw RuntimeException("Canceled")
+                DownloadStatus.PAUSED -> throw RuntimeException("Paused")
+                else -> Unit
+            }
+            if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+                update(taskId) { t ->
+                    if (t.status == DownloadStatus.RUNNING) t.copy(
+                        status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = ""
+                    ) else t
+                }
+                throw RuntimeException("Paused")
+            }
+            val timeUs = when {
+                line.startsWith("out_time_us=") -> line.removePrefix("out_time_us=").trim().toLongOrNull()
+                line.startsWith("out_time_ms=") -> line.removePrefix("out_time_ms=").trim().toLongOrNull()
+                else -> null
+            } ?: return@runFfmpeg
+            if (timeUs < 0L) return@runFfmpeg
+            val now = System.currentTimeMillis()
+            if (now - lastUpdate < 200L && (endUs == null || timeUs < endUs)) return@runFfmpeg
+            lastUpdate = now
+            val frac = if (durationSec != null) {
+                ((timeUs / 1_000_000.0) / durationSec).coerceIn(0.0, 1.0)
+            } else 0.5
+            val pct = (progressBase + (frac * progressSpan).toFloat()).coerceIn(progressBase, 99.5f)
+            update(taskId) { t ->
+                if (t.status == DownloadStatus.CANCELED || t.status == DownloadStatus.PAUSED) t
+                else t.copy(
+                    status = DownloadStatus.RUNNING,
+                    progress = maxOf(t.progress, pct),
+                    speed = "",
+                    eta = "",
+                    downloadedText = stageLabel
+                )
+            }
+        }
+        result.getOrThrow()
+        if (!out.exists() || out.length() <= 0L) throw RuntimeException("Output file is missing")
+    }
+
+    private fun updatePreparedPart(
+        taskId: String,
+        base: Float,
+        span: Float,
+        done: Long,
+        total: Long,
+        speedBps: Double,
+        stageLabel: String
+    ) {
+        val fraction = if (total > 0L) (done.toDouble() / total).coerceIn(0.0, 1.0) else 0.0
+        val overall = if (total > 0L) {
+            (base + fraction * span).toFloat()
+        } else {
+            if (base <= 0f) 0.1f else base + minOf(0.1f, span)
+        }
+        val etaSec = if (total > 0L && speedBps > 0.0) {
+            ((total - done).coerceAtLeast(0L) / speedBps).toLong()
+        } else -1L
+        update(taskId) { t ->
+            if (t.status == DownloadStatus.CANCELED || t.status == DownloadStatus.PAUSED) t
+            else t.copy(
+                status = DownloadStatus.RUNNING,
+                progress = maxOf(t.progress, overall.coerceIn(0f, 99.5f)),
+                speed = if (speedBps > 0.0) formatSpeed(speedBps) else t.speed,
+                eta = when {
+                    etaSec >= 0L -> formatEta(etaSec)
+                    total <= 0L -> ""
+                    else -> t.eta
+                },
+                downloadedText = if (total > 0L) {
+                    "$stageLabel ${formatBytesShort(done)} / ${formatBytesShort(total)}"
+                } else {
+                    "$stageLabel ${formatBytesShort(done)}"
+                }
+            )
+        }
+    }
+
+    private fun fetchPreparedPart(
+        taskId: String,
+        task: DownloadTask,
+        urlStr: String,
+        dest: File,
+        progressBase: Float,
+        progressSpan: Float,
+        stageLabel: String,
+        userAgent: String
+    ) {
+        dest.parentFile?.mkdirs()
+        var existing = if (dest.exists()) dest.length() else 0L
+        var current = urlStr
+        var redirects = 0
+        var noRangeRetried = false
+        while (true) {
+            ensurePreparedActive(taskId)
+            if (redirects > 6) throw RuntimeException("Too many redirects")
+            val c = (URL(current).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 20000
+                readTimeout = 30000
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+                if (task.url.startsWith("http://", ignoreCase = true) ||
+                    task.url.startsWith("https://", ignoreCase = true)
+                ) {
+                    setRequestProperty("Referer", task.url)
+                }
+                if (existing > 0L) setRequestProperty("Range", "bytes=$existing-")
+            }
+            val code = try {
+                c.responseCode
+            } catch (e: Exception) {
+                c.disconnect()
+                throw e
+            }
+            if (code in 300..399) {
+                val location = c.getHeaderField("Location")
+                c.disconnect()
+                if (location.isNullOrBlank()) throw RuntimeException("HTTP Error $code")
+                current = URL(URL(current), location).toString()
+                redirects++
+                continue
+            }
+            if (code == 416) {
+                val total = c.getHeaderField("Content-Range")
+                    ?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                c.disconnect()
+                if (existing > 0L && total != null && total > 0L && existing >= total) {
+                    // The part was already complete when the task was paused.
+                    updatePreparedPart(
+                        taskId, progressBase, progressSpan, existing, total, 0.0, stageLabel
+                    )
+                    return
+                }
+                if (existing > 0L && !noRangeRetried) {
+                    noRangeRetried = true
+                    runCatching { dest.delete() }
+                    existing = 0L
+                    continue
+                }
+                throw RuntimeException("Download range not satisfiable")
+            }
+            if (code !in 200..299) {
+                c.disconnect()
+                throw RuntimeException("HTTP Error $code")
+            }
+            try {
+                val servedPartial = code == 206 && existing > 0L
+                val offset = if (servedPartial) existing else 0L
+                if (!servedPartial && existing > 0L) existing = 0L
+                val total = when {
+                    servedPartial -> parseContentRangeTotal(c.getHeaderField("Content-Range"))
+                        ?: c.contentLengthLong.takeIf { it > 0L }?.let { it + offset }
+                        ?: -1L
+                    else -> c.contentLengthLong.takeIf { it > 0L } ?: -1L
+                }
+                val sessionStarted = System.currentTimeMillis()
+                c.inputStream.use { input ->
+                    FileOutputStream(dest, offset > 0L).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var done = offset
+                        var lastBytes = offset
+                        var lastTime = 0L
+                        while (true) {
+                            val st = taskStatus(taskId)
+                            if (st == DownloadStatus.CANCELED) throw RuntimeException("Canceled")
+                            if (st == DownloadStatus.PAUSED) throw RuntimeException("Paused")
+                            if (autoDriveUploadIds.contains(taskId) && !DriveManager.isOnUnmeteredNetwork()) {
+                                update(taskId) { t ->
+                                    if (t.status == DownloadStatus.RUNNING) {
+                                        t.copy(status = DownloadStatus.PAUSED, speed = "", eta = "", downloadedText = "")
+                                    } else t
+                                }
+                                throw RuntimeException("Paused")
+                            }
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            done += n
+                            val now = System.currentTimeMillis()
+                            val isFinalChunk = total > 0L && done >= total
+                            if (lastTime == 0L || now - lastTime >= 150L || isFinalChunk) {
+                                val elapsed = (now - sessionStarted).coerceAtLeast(1L)
+                                val avgBps = (done - offset) * 1000.0 / elapsed
+                                val instBps = if (lastTime > 0L && now > lastTime) {
+                                    (done - lastBytes) * 1000.0 / (now - lastTime)
+                                } else avgBps
+                                val speedBps = if (instBps > 0) instBps else avgBps
+                                lastBytes = done
+                                lastTime = now
+                                updatePreparedPart(
+                                    taskId, progressBase, progressSpan, done, total, speedBps, stageLabel
+                                )
+                            }
+                        }
+                    }
+                }
+                if (total > 0L && dest.length() < total) {
+                    throw RuntimeException("Download incomplete")
+                }
+                if (total > 0L) {
+                    updatePreparedPart(
+                        taskId, progressBase, progressSpan, dest.length(), total, 0.0, stageLabel
+                    )
+                }
+                return
+            } finally {
+                c.disconnect()
+            }
+        }
+    }
+
+    private fun finalizePreparedVideo(
+        context: Context,
+        outDir: File,
+        staged: File,
+        task: DownloadTask
+    ): String {
+        if (!staged.exists() || staged.length() <= 0L) throw RuntimeException("Empty output file")
+        val safeTitle = DownloadNaming.baseName(task.title, "video_${System.currentTimeMillis()}")
+        val labelQuality = DownloadNaming.qualityFromLabel(task.formatLabel)
+        val stem = DownloadNaming.finalVideoStem(safeTitle, labelQuality, null)
+        val ext = staged.extension.ifBlank { "mp4" }
+        val finalFile = uniqueFile(outDir, "$stem.$ext")
+        if (!staged.renameTo(finalFile)) {
+            staged.copyTo(finalFile, overwrite = true)
+            staged.delete()
+        }
+        return moveToPublicIfNeeded(context, finalFile.absolutePath, false)
+    }
+
+    private fun finalizePreparedAudio(
+        context: Context,
+        outDir: File,
+        staged: File,
+        task: DownloadTask
+    ): String {
+        if (!staged.exists() || staged.length() <= 0L) throw RuntimeException("Empty output file")
+        val safeTitle = DownloadNaming.baseName(task.title, "audio_${System.currentTimeMillis()}")
+        val ext = staged.extension.ifBlank { "mp3" }
+        val finalFile = uniqueFile(outDir, "$safeTitle.$ext")
+        if (!staged.renameTo(finalFile)) {
+            staged.copyTo(finalFile, overwrite = true)
+            staged.delete()
+        }
+        return moveToPublicIfNeeded(context, finalFile.absolutePath, true)
     }
 
     // ---- Direct media-link downloads (native HTTP, byte-accurate progress) ----

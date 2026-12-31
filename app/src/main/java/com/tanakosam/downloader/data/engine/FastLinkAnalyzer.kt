@@ -337,6 +337,7 @@ object FastLinkAnalyzer {
 
     private data class HlsVariant(
         val formatId: String,
+        val url: String,
         val height: Int,
         val bandwidth: Long,
         val vcodec: String?,
@@ -345,9 +346,9 @@ object FastLinkAnalyzer {
 
     /**
      * Native fast xHamster analysis: parse the page's `window.initials` JSON, decrypt the
-     * HLS master URL, and read the master playlist directly. Downloads still run through
-     * yt-dlp using the matching `single:hls-*` / audio format ids; any failure falls back
-     * to the normal yt-dlp extractor.
+     * HLS master URL, and read the master playlist directly. The selected variant URL is
+     * handed to the native ffmpeg downloader so playback starts immediately; any failure
+     * falls back to the normal yt-dlp extractor.
      */
     private fun analyzeXHamster(url: String): VideoMeta? {
         val html = httpGet(url, accept = "text/html,application/xhtml+xml,*/*;q=0.8") ?: return null
@@ -387,12 +388,16 @@ object FastLinkAnalyzer {
                 fileSizeBytes = size,
                 isAudioOnly = false,
                 isVideoOnly = false,
-                sizeIsEstimate = true
+                sizeIsEstimate = true,
+                mediaUrl = variant.url,
+                mediaIsHls = true,
+                mediaUserAgent = BROWSER_UA,
+                mediaSourceCodec = variant.acodec
             )
         }
 
         val audioSource = variants.minByOrNull { it.bandwidth } ?: return null
-        options += audioOnlyOptionsFromCombined(audioSource.formatId, duration)
+        options += audioOnlyOptionsFromCombined(audioSource, duration)
 
         val title = video.optString("title").trim().ifBlank { "xHamster video" }
         val uploader = video.optJSONObject("author")?.optString("name")?.trim()?.takeIf { it.isNotBlank() }
@@ -403,7 +408,8 @@ object FastLinkAnalyzer {
         return meta(url, id, title.take(120), thumbnail, uploader, duration, options)
     }
 
-    private fun audioOnlyOptionsFromCombined(sourceFormatId: String, durationSec: Long?): List<FormatOption> {
+    private fun audioOnlyOptionsFromCombined(source: HlsVariant, durationSec: Long?): List<FormatOption> {
+        val sourceFormatId = source.formatId
         fun est(target: String): Pair<Long?, Boolean> {
             if (durationSec == null || durationSec <= 0) return null to true
             val kbps = when (target) {
@@ -417,6 +423,8 @@ object FastLinkAnalyzer {
         val mp3Size = est("mp3")
         val m4aSize = est("m4a")
         val opusSize = est("opus")
+        val url = source.url
+        val codec = source.acodec
         return listOf(
             FormatOption(
                 formatId = "audiomp3:$sourceFormatId",
@@ -428,7 +436,11 @@ object FastLinkAnalyzer {
                 fileSizeBytes = mp3Size.first,
                 isAudioOnly = true,
                 isVideoOnly = false,
-                sizeIsEstimate = mp3Size.second
+                sizeIsEstimate = mp3Size.second,
+                mediaUrl = url,
+                mediaIsHls = true,
+                mediaUserAgent = BROWSER_UA,
+                mediaSourceCodec = codec
             ),
             FormatOption(
                 formatId = "audiom4a:$sourceFormatId",
@@ -440,7 +452,11 @@ object FastLinkAnalyzer {
                 fileSizeBytes = m4aSize.first,
                 isAudioOnly = true,
                 isVideoOnly = false,
-                sizeIsEstimate = m4aSize.second
+                sizeIsEstimate = m4aSize.second,
+                mediaUrl = url,
+                mediaIsHls = true,
+                mediaUserAgent = BROWSER_UA,
+                mediaSourceCodec = codec
             ),
             FormatOption(
                 formatId = "audioopus:$sourceFormatId",
@@ -452,7 +468,11 @@ object FastLinkAnalyzer {
                 fileSizeBytes = opusSize.first,
                 isAudioOnly = true,
                 isVideoOnly = false,
-                sizeIsEstimate = opusSize.second
+                sizeIsEstimate = opusSize.second,
+                mediaUrl = url,
+                mediaIsHls = true,
+                mediaUserAgent = BROWSER_UA,
+                mediaSourceCodec = codec
             )
         )
     }
@@ -486,6 +506,7 @@ object FastLinkAnalyzer {
             val codecParts = codecs.split(',')
             variants += HlsVariant(
                 formatId = "hls-${tbr.toInt()}",
+                url = variantUrl,
                 height = height,
                 bandwidth = bandwidth,
                 vcodec = codecParts.firstOrNull { it.contains("avc1") || it.contains("h264") }?.trim(),

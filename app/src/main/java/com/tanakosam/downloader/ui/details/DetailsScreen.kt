@@ -96,7 +96,13 @@ private data class DriveUploadRequest(
     val audioFormat: String?,
     val playlistEntries: List<PlaylistEntry> = emptyList(),
     val sizeBytes: Long? = null,
-    val ext: String? = null
+    val ext: String? = null,
+    val mediaUrl: String? = null,
+    val mediaAudioUrl: String? = null,
+    val mediaIsHls: Boolean = false,
+    val mediaUserAgent: String? = null,
+    val mediaSourceCodec: String? = null,
+    val durationSeconds: Long? = null
 )
 
 // GitHub Actions runners have ~14 GB of temporary disk; keep cloud jobs to 10 GB and
@@ -162,7 +168,14 @@ fun DetailsScreen(
                 formatLabel = req.formatLabel,
                 isAudioOnly = req.isAudioOnly,
                 audioFormat = req.audioFormat,
-                uploadToDrive = uploadToDrive
+                uploadToDrive = uploadToDrive,
+                mediaUrl = req.mediaUrl,
+                mediaAudioUrl = req.mediaAudioUrl,
+                mediaIsHls = req.mediaIsHls,
+                mediaUserAgent = req.mediaUserAgent,
+                mediaSourceCodec = req.mediaSourceCodec,
+                mediaExt = req.ext,
+                durationSeconds = req.durationSeconds
             )
         }
         onOpenDownloads()
@@ -340,7 +353,14 @@ fun DetailsScreen(
                                         formatId = selected.formatId,
                                         formatLabel = selected.label,
                                         isAudioOnly = selected.isAudioOnly,
-                                        audioFormat = audioFormat
+                                        audioFormat = audioFormat,
+                                        mediaUrl = selected.mediaUrl,
+                                        mediaAudioUrl = selected.mediaAudioUrl,
+                                        mediaIsHls = selected.mediaIsHls,
+                                        mediaUserAgent = selected.mediaUserAgent,
+                                        mediaSourceCodec = selected.mediaSourceCodec,
+                                        mediaExt = selected.ext,
+                                        durationSeconds = meta.durationSeconds
                                     )
                                 }
 
@@ -382,7 +402,13 @@ fun DetailsScreen(
                                         audioFormat = audioFormat,
                                         playlistEntries = meta.playlistEntries,
                                         sizeBytes = selected.fileSizeBytes,
-                                        ext = selected.ext
+                                        ext = selected.ext,
+                                        mediaUrl = selected.mediaUrl,
+                                        mediaAudioUrl = selected.mediaAudioUrl,
+                                        mediaIsHls = selected.mediaIsHls,
+                                        mediaUserAgent = selected.mediaUserAgent,
+                                        mediaSourceCodec = selected.mediaSourceCodec,
+                                        durationSeconds = meta.durationSeconds
                                     )
                                 )
                             },

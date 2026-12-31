@@ -44,6 +44,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private val jsRuntimeFile: File = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so")
     private val sniffer = StreamSniffer(cookiesFile)
     private val youTubeFast = YouTubeFastAnalyzer(appContext)
+    private val ffmpegProcesses = ConcurrentHashMap<String, Process>()
 
     private data class CachedMeta(val at: Long, val meta: VideoMeta)
 
@@ -191,7 +192,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
                     .onFailure { Log.w(TAG, "InnerTube analysis failed: ${it.message}") }
                     .getOrNull()
                 if (fastInfo != null && hasPlayableFormats(fastInfo)) {
-                    val meta = mapToMeta(cleanUrl, fastInfo)
+                    val meta = mapToMeta(cleanUrl, fastInfo, attachPrepared = true)
                     Log.i(
                         TAG,
                         "Analyzed ${fastInfo.id} via InnerTube in ${System.currentTimeMillis() - fastStarted}ms " +
@@ -752,11 +753,66 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         }
     }
 
+    override suspend fun runFfmpeg(
+        args: List<String>,
+        processId: String,
+        onLine: (String) -> Unit
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized()
+            ensureDownloadTools()
+            val binary = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+            if (!binary.exists()) throw RuntimeException("ffmpeg is not available")
+            val pkgRoot = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+            val pythonDir = File(pkgRoot, "python")
+            val ffmpegDir = File(pkgRoot, "ffmpeg")
+            val aria2cDir = File(pkgRoot, "aria2c")
+            val command = ArrayList<String>(args.size + 1)
+            command += binary.absolutePath
+            command += args
+            val pb = ProcessBuilder(command)
+            val env = pb.environment()
+            env["LD_LIBRARY_PATH"] =
+                "${pythonDir.absolutePath}/usr/lib:${ffmpegDir.absolutePath}/usr/lib:${aria2cDir.absolutePath}/usr/lib"
+            env["SSL_CERT_FILE"] = File(pythonDir, "usr/etc/tls/cert.pem").absolutePath
+            env["PATH"] = (System.getenv("PATH") ?: "") + ":" + appContext.applicationInfo.nativeLibraryDir
+            env["HOME"] = File(pythonDir, "usr").absolutePath
+            env["TMPDIR"] = appContext.cacheDir.absolutePath
+            pb.redirectErrorStream(true)
+            val proc = pb.start()
+            ffmpegProcesses[processId] = proc
+            try {
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        onLine(line)
+                    }
+                }
+                val code = proc.waitFor()
+                if (code != 0) throw RuntimeException("ffmpeg failed ($code)")
+                code
+            } catch (t: Throwable) {
+                runCatching { proc.destroy() }
+                throw t
+            } finally {
+                ffmpegProcesses.remove(processId, proc)
+            }
+        }.onFailure {
+            Log.w(TAG, "ffmpeg run failed for $processId: ${it.message}")
+        }
+    }
+
     override fun cancel(processId: String): Boolean {
-        return runCatching {
+        var cancelledFfmpeg = false
+        ffmpegProcesses.remove(processId)?.let { proc ->
+            runCatching { proc.destroy() }
+            cancelledFfmpeg = true
+        }
+        val cancelledYtDlp = runCatching {
             YoutubeDL.getInstance().destroyProcessById(processId)
             true
         }.getOrElse { false }
+        return cancelledYtDlp || cancelledFfmpeg
     }
 
     override fun setCookies(content: String): Result<Unit> = runCatching {
@@ -779,11 +835,21 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         }
     }
 
-    private suspend fun mapToMeta(url: String, info: VideoInfo): VideoMeta {
+    private suspend fun mapToMeta(
+        url: String,
+        info: VideoInfo,
+        attachPrepared: Boolean = false
+    ): VideoMeta {
         val durationSec = info.duration?.toLong()?.takeIf { it > 0 }
         val raw = info.formats ?: emptyList()
         val options = buildDownloadOptions(raw, durationSec)
-        val formats = resolveSizes(options, raw, durationSec)
+        val resolved = resolveSizes(options, raw, durationSec)
+        val formats = if (attachPrepared) {
+            val byId = raw.mapNotNull { f -> f.formatId?.let { it to f } }.toMap()
+            resolved.map { attachPreparedMedia(it, byId) }
+        } else {
+            resolved
+        }
         return VideoMeta(
             url = url,
             id = info.id,
@@ -792,6 +858,62 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             uploader = info.uploader,
             durationSeconds = durationSec,
             formats = formats
+        )
+    }
+
+    /**
+     * For InnerTube fast YouTube analysis, records the direct googlevideo URLs behind each
+     * format option so DownloadManager can download them natively via HTTP without starting
+     * yt-dlp's Python runtime. Options whose streams are HLS/DASH manifests or missing direct
+     * URLs are left untouched and fall back to yt-dlp.
+     */
+    private fun attachPreparedMedia(
+        opt: FormatOption,
+        byId: Map<String, VideoFormat>
+    ): FormatOption {
+        fun directUrl(f: VideoFormat?): String? {
+            val fmt = f ?: return null
+            val u = fmt.url?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return null
+            if (!fmt.manifestUrl.isNullOrBlank() || isPlaylistUrl(u)) return null
+            return u
+        }
+        val fid = opt.formatId
+        val mergeIds = when {
+            fid.startsWith("mergewebm:") -> fid.removePrefix("mergewebm:").split("+")
+            fid.startsWith("mergemp3:") -> fid.removePrefix("mergemp3:").split("+")
+            fid.startsWith("mergeopus:") -> fid.removePrefix("mergeopus:").split("+")
+            fid.startsWith("mergeopust:") -> fid.removePrefix("mergeopust:").split("+")
+            fid.startsWith("merge:") -> fid.removePrefix("merge:").split("+")
+            else -> null
+        }
+        if (mergeIds != null && mergeIds.size == 2) {
+            val vid = byId[mergeIds[0]]
+            val aud = byId[mergeIds[1]]
+            val vUrl = directUrl(vid) ?: return opt
+            val aUrl = directUrl(aud) ?: return opt
+            return opt.copy(
+                mediaUrl = vUrl,
+                mediaAudioUrl = aUrl,
+                mediaIsHls = false,
+                mediaUserAgent = YouTubeFastAnalyzer.USER_AGENT,
+                mediaSourceCodec = codecValue(aud?.acodec)
+            )
+        }
+        val sourceId = when {
+            fid.startsWith("single:") -> fid.removePrefix("single:")
+            fid.startsWith("audiomp3:") -> fid.removePrefix("audiomp3:")
+            fid.startsWith("audiom4a:") -> fid.removePrefix("audiom4a:")
+            fid.startsWith("audioopus:") -> fid.removePrefix("audioopus:")
+            fid.startsWith("audio:") -> fid.removePrefix("audio:")
+            else -> null
+        } ?: return opt
+        val src = byId[sourceId] ?: return opt
+        val srcUrl = directUrl(src) ?: return opt
+        return opt.copy(
+            mediaUrl = srcUrl,
+            mediaIsHls = false,
+            mediaUserAgent = YouTubeFastAnalyzer.USER_AGENT,
+            mediaSourceCodec = codecValue(src.acodec)
         )
     }
 
