@@ -292,6 +292,11 @@ fun DownloadsScreen(onBack: () -> Unit) {
                 )
             },
             confirmButton = {
+                TextButton(onClick = { completionPromptTask = null }) {
+                    Text("Done")
+                }
+            },
+            dismissButton = {
                 TextButton(onClick = {
                     completionPromptTask = null
                     task.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
@@ -304,11 +309,6 @@ fun DownloadsScreen(onBack: () -> Unit) {
                     )
                     Spacer(Modifier.width(5.dp))
                     Text("Upload to Drive")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { completionPromptTask = null }) {
-                    Text("Done")
                 }
             }
         )
