@@ -44,6 +44,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     private val jsRuntimeFile: File = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so")
     private val sniffer = StreamSniffer(cookiesFile)
     private val youTubeFast = YouTubeFastAnalyzer(appContext)
+    private val sharedCookies = SharedCookieStore(appContext)
     private val toolProcesses = ConcurrentHashMap<String, Process>()
 
     private data class CachedMeta(val at: Long, val meta: VideoMeta)
@@ -514,8 +515,69 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
     }
 
     private suspend fun analyzeWithYtDlp(targetUrl: String): VideoMeta {
-        val info = fetchInfo(targetUrl)
-        return mapToMeta(targetUrl, info)
+        return try {
+            mapToMeta(targetUrl, fetchInfo(targetUrl))
+        } catch (e: Throwable) {
+            if (!isYouTubeUrl(targetUrl) || hasCookies() || !isYouTubeAuthError(e)) throw e
+            // Public YouTube videos can still be gated behind "sign in to confirm you're
+            // not a bot" / age checks. Retry with server-managed burner session cookies
+            // (fetched at runtime; never bundled in the APK). Manual Settings cookies have
+            // already been tried above and always take precedence.
+            Log.i(TAG, "YouTube requires sign-in; retrying analysis with shared session cookie")
+            mapToMeta(targetUrl, fetchInfoWithSharedCookie(targetUrl, e))
+        }
+    }
+
+    private suspend fun fetchInfoWithSharedCookie(targetUrl: String, originalError: Throwable): VideoInfo {
+        val tried = HashSet<Int>()
+        var lastError: Throwable = originalError
+
+        suspend fun attempt(cookie: SharedCookieStore.SharedCookie): VideoInfo? {
+            val request = buildInfoRequest(
+                targetUrl,
+                fastYouTube = false,
+                cookieFile = sharedCookies.file
+            )
+            val result = runCatching { YoutubeDL.getInstance().getInfo(request) }
+            val info = result.getOrNull()
+            if (info != null && hasPlayableFormats(info)) return info
+            val err = result.exceptionOrNull()
+                ?: RuntimeException("Requested format is not available")
+            lastError = err
+            if (isYouTubeAuthError(err) || isFormatAvailabilityError(err)) {
+                sharedCookies.invalidate(cookie.slot)
+                return null
+            }
+            throw err
+        }
+
+        sharedCookies.cached()?.takeIf { it.slot !in tried }?.let { cookie ->
+            tried += cookie.slot
+            attempt(cookie)?.let { return it }
+        }
+        while (true) {
+            val cookie = sharedCookies.fetchNext(tried) ?: break
+            if (!tried.add(cookie.slot)) break
+            attempt(cookie)?.let { return it }
+        }
+        throw lastError
+    }
+
+    private fun isYouTubeAuthError(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        val seen = HashSet<Throwable>()
+        while (cur != null && seen.add(cur)) {
+            val msg = cur.message.orEmpty().lowercase(Locale.US)
+            if (msg.contains("sign in to confirm") ||
+                msg.contains("please sign in") ||
+                msg.contains("login_required") ||
+                msg.contains("not a bot") ||
+                msg.contains("confirm your age") ||
+                msg.contains("age-restricted")
+            ) return true
+            cur = cur.cause
+        }
+        return false
     }
 
     private fun fetchInfo(targetUrl: String): VideoInfo {
@@ -534,7 +596,11 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         return YoutubeDL.getInstance().getInfo(buildInfoRequest(targetUrl, fastYouTube = false))
     }
 
-    private fun buildInfoRequest(targetUrl: String, fastYouTube: Boolean): YoutubeDLRequest {
+    private fun buildInfoRequest(
+        targetUrl: String,
+        fastYouTube: Boolean,
+        cookieFile: File? = null
+    ): YoutubeDLRequest {
         val request = YoutubeDLRequest(targetUrl)
         request.addOption("--dump-single-json")
         request.addOption("--no-playlist")
@@ -542,7 +608,8 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
         request.addOption("--skip-download")
         request.addOption("--socket-timeout", ANALYSIS_SOCKET_TIMEOUT)
         request.addOption("--extractor-retries", ANALYSIS_EXTRACTOR_RETRIES)
-        addCookies(request)
+        val cookie = cookieFile ?: cookiesFile.takeIf { hasCookies() }
+        if (cookie != null) request.addOption("--cookies", cookie.absolutePath)
         if (fastYouTube) {
             // Without this explicit client, merely having the bundled JS runtime available
             // makes yt-dlp try tv_samsung + a JS challenge chain first (15s+). The visionos
@@ -718,8 +785,9 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             ensureCoreInitialized()
             ensureDownloadTools()
             addCookies(request)
-            val command = runCatching { request.buildCommand() }.getOrDefault(emptyList())
-            val fastYouTube = !hasCookies() && command.any { isYouTubeUrl(it) }
+            val baseCommand = runCatching { request.buildCommand() }.getOrDefault(emptyList())
+            val isYt = baseCommand.any { isYouTubeUrl(it) }
+            val fastYouTube = !hasCookies() && isYt
             if (fastYouTube) {
                 // Use the same fast client that produced the chosen format ids during analysis,
                 // and avoid yt-dlp's slow JS-client fallback chain on every download start.
@@ -727,30 +795,93 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             } else {
                 addJsRuntime(request)
             }
-            val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                val text = line ?: ""
-                // aria2c summary lines carry their own ETA ("ETA:9s" / "ETA:1m20s");
-                // the library's ETA parser does not always understand them, so prefer ours.
-                val eta = extractAria2cEta(text)
-                    ?: if (etaInSeconds > 0) formatEta(etaInSeconds) else ""
-                onProgress(
-                    DownloadProgress(
-                        // Parse the raw progress line ourselves as well as relying on the
-                        // library: its regexes miss some aria2c / yt-dlp variants and then
-                        // keep returning the previous value (or -1), leaving the bar at 0%.
-                        percent = extractPercent(text) ?: progress,
-                        eta = eta,
-                        line = text,
-                        speed = extractSpeed(text)
-                    )
-                )
+            try {
+                executeYtDlp(request, processId, onProgress)
+            } catch (e: Throwable) {
+                // A restricted video was analyzed with a shared session, so the signed-out
+                // "visionos" fast attempt often fails first with "Requested format is not
+                // available" rather than an explicit sign-in error. Retry both cases with
+                // the shared session so the authed clients can resolve the chosen formats.
+                if (isYt && !hasCookies() && (isYouTubeAuthError(e) || isFormatAvailabilityError(e))) {
+                    Log.i(TAG, "YouTube download needs a signed-in session; retrying with shared cookie")
+                    downloadWithSharedCookie(baseCommand, processId, onProgress, e)
+                } else {
+                    throw e
+                }
             }
-            val out = response.out.ifBlank { "Download completed" }
-            Log.i(TAG, "Download done: $out")
-            out
         }.onFailure {
             Log.e(TAG, "Download failed", it)
         }
+    }
+
+    private fun executeYtDlp(
+        request: YoutubeDLRequest,
+        processId: String,
+        onProgress: (DownloadProgress) -> Unit
+    ): String {
+        val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+            val text = line ?: ""
+            // aria2c summary lines carry their own ETA ("ETA:9s" / "ETA:1m20s");
+            // the library's ETA parser does not always understand them, so prefer ours.
+            val eta = extractAria2cEta(text)
+                ?: if (etaInSeconds > 0) formatEta(etaInSeconds) else ""
+            onProgress(
+                DownloadProgress(
+                    // Parse the raw progress line ourselves as well as relying on the
+                    // library: its regexes miss some aria2c / yt-dlp variants and then
+                    // keep returning the previous value (or -1), leaving the bar at 0%.
+                    percent = extractPercent(text) ?: progress,
+                    eta = eta,
+                    line = text,
+                    speed = extractSpeed(text)
+                )
+            )
+        }
+        val out = response.out.ifBlank { "Download completed" }
+        Log.i(TAG, "Download done: $out")
+        return out
+    }
+
+    /**
+     * Retries a YouTube download with server-managed shared cookies after a sign-in / bot-check
+     * failure. The original request snapshot is rebuilt without the signed-out "visionos"
+     * client override because authenticated extraction needs yt-dlp's normal client chain plus
+     * the bundled QuickJS runtime for JS challenges.
+     */
+    private suspend fun downloadWithSharedCookie(
+        baseCommand: List<String>,
+        processId: String,
+        onProgress: (DownloadProgress) -> Unit,
+        originalError: Throwable
+    ): String {
+        val tried = HashSet<Int>()
+        var lastError: Throwable = originalError
+
+        suspend fun attempt(cookie: SharedCookieStore.SharedCookie): String? {
+            val retry = YoutubeDLRequest(baseCommand)
+            retry.addOption("--cookies", sharedCookies.file.absolutePath)
+            addJsRuntime(retry)
+            val result = runCatching { executeYtDlp(retry, processId, onProgress) }
+            result.getOrNull()?.let { return it }
+            val err = result.exceptionOrNull() ?: RuntimeException("Download failed")
+            lastError = err
+            if (isYouTubeAuthError(err) || isFormatAvailabilityError(err)) {
+                sharedCookies.invalidate(cookie.slot)
+                return null
+            }
+            throw err
+        }
+
+        sharedCookies.cached()?.takeIf { it.slot !in tried }?.let { cookie ->
+            tried += cookie.slot
+            attempt(cookie)?.let { return it }
+        }
+        while (true) {
+            val cookie = sharedCookies.fetchNext(tried) ?: break
+            if (!tried.add(cookie.slot)) break
+            attempt(cookie)?.let { return it }
+        }
+        throw lastError
     }
 
     override suspend fun runFfmpeg(

@@ -391,7 +391,7 @@ fun SettingsScreen(
             ) {
 
                 Text(
-                    "Paste your YouTube/Netscape cookie text here so sign-in or age-restricted videos can work.",
+                    "Optional. Sign-in and age-restricted YouTube videos automatically use a shared session. Paste your own YouTube/Netscape cookie text here to override it.",
                     fontSize = 13.sp,
                     color = colors.onSurfaceVariant,
                     lineHeight = 19.sp
@@ -482,7 +482,7 @@ fun SettingsScreen(
                         Spacer(Modifier.width(9.dp))
 
                         Text(
-                            "Cookies active: ${if (cookieActive) "Yes" else "No"}",
+                            "Personal cookies saved: ${if (cookieActive) "Yes" else "No"}",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )

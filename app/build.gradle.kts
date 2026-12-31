@@ -16,8 +16,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 39
-        versionName = "1.17.11"
+        versionCode = 40
+        versionName = "1.17.12"
 
         val localProps = Properties().apply {
             val localFile = rootProject.file("local.properties")
@@ -38,6 +38,9 @@ android {
         val installTrackerUrl = secretValue("tanakosam.installTrackerUrl")
             .ifBlank { "https://tanakosam-installs.gattarakesh.workers.dev" }
         buildConfigField("String", "INSTALL_TRACKER_URL", "\"$installTrackerUrl\"")
+        val sharedCookieUrl = secretValue("tanakosam.sharedCookieUrl")
+            .ifBlank { "https://tanakosam-cookies.gattarakesh.workers.dev/api/yt-cookie" }
+        buildConfigField("String", "SHARED_COOKIE_URL", "\"$sharedCookieUrl\"")
 
         // Own Google OAuth "Desktop app" client for Drive sign-in (rclone uses its shared
         // client by default, which Google rate-limits). Stored in gitignored local.properties

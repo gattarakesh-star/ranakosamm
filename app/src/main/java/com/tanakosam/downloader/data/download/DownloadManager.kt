@@ -2301,7 +2301,17 @@ object DownloadManager {
             msg.contains("Unsupported URL", ignoreCase = true) -> "This website or link is not supported."
             msg.contains("Private video", ignoreCase = true) -> "This video is private."
             msg.contains("Video unavailable", ignoreCase = true) -> "This video is unavailable."
-            msg.contains("Sign in", ignoreCase = true) -> "This video requires sign-in."
+            msg.contains("members-only", ignoreCase = true) ||
+                msg.contains("members only", ignoreCase = true) ->
+                "This video is members-only on YouTube and needs the member's cookies."
+            msg.contains("not a bot", ignoreCase = true) ->
+                "YouTube blocked this download with a sign-in check. Please try again in a moment."
+            msg.contains("confirm your age", ignoreCase = true) ||
+                msg.contains("age-restricted", ignoreCase = true) ->
+                "This video is age-restricted on YouTube. Please try again or save your own cookies in Settings."
+            msg.contains("Sign in", ignoreCase = true) ||
+                msg.contains("Please sign in", ignoreCase = true) ->
+                "YouTube requires sign-in for this download. Please try again or save your own cookies in Settings."
             msg.contains("HTTP Error 403", ignoreCase = true) -> "Access denied (403)."
             msg.contains("Unable to download webpage", ignoreCase = true) -> "Network error. Check your connection."
             else -> msg.ifBlank { "Download failed." }

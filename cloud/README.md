@@ -271,3 +271,25 @@ as `BuildConfig.INSTALL_TRACKER_URL`; can be overridden with `-Ptanakosam.instal
 - Deploy with `wrangler` or the Cloudflare API using a `durable_object_namespace` binding
   named `INSTALLS` (class `InstallStore`) and migration `new_sqlite_classes`.
 - Checking stats: `curl https://tanakosam-installs.gattarakesh.workers.dev/api/stats`.
+
+## Shared YouTube cookies (`cookie-worker.js`)
+
+Separate Worker: `https://tanakosam-cookies.gattarakesh.workers.dev` (baked into the APK
+as `BuildConfig.SHARED_COOKIE_URL`; can be overridden with `-Ptanakosam.sharedCookieUrl=...`).
+
+- Stores 3–4 burner-account YouTube cookie files (Netscape format) as Cloudflare Worker secrets
+  `YT_COOKIES_0` … `YT_COOKIES_3`. Cookies are never committed to git or embedded in the APK.
+- Routes: `GET /api/yt-cookie?slot=N` (requires header `X-TanaKosam-Client: android`) returns
+  one slot's cookie text; `GET /api/yt-cookie/meta` returns only slot metadata; `GET /health`.
+- App behavior (`SharedCookieStore.kt` + `YtDlpEngineImpl.kt`): normal videos keep the fast
+  signed-out InnerTube path. If YouTube returns sign-in / age check / bot check for a video
+  (analysis or download), the app fetches a shared cookie from the Worker, retries with the
+  bundled yt-dlp + QuickJS runtime, and rotates to the next slot if a slot fails. Manual
+  cookies saved in Settings still take precedence.
+- Deploy script with the Cloudflare API (module Worker, no Durable Object binding needed):
+  `PUT /accounts/{account_id}/workers/scripts/tanakosam-cookies` (multipart `metadata` +
+  `cookie-worker.js`), then enable the workers.dev route and add each secret with
+  `PUT /accounts/{account_id}/workers/scripts/tanakosam-cookies/secrets` JSON body
+  `{"name":"YT_COOKIES_0","text":"<cookie file text>","type":"secret_text"}`.
+- Rotating a cookie: upload a fresh export as the same secret name; no app release is needed.
+- Checking status without exposing cookies: `curl https://tanakosam-cookies.gattarakesh.workers.dev/api/yt-cookie/meta`.
