@@ -16,8 +16,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 40
-        versionName = "1.17.12"
+        versionCode = 41
+        versionName = "1.17.13"
 
         val localProps = Properties().apply {
             val localFile = rootProject.file("local.properties")
@@ -132,6 +132,8 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     implementation("io.coil-kt:coil-compose:2.4.0")
+    // Pure-Java bzip2 decompressor used by the on-device APK delta updater (BSDIFF40).
+    implementation("org.apache.commons:commons-compress:1.21")
 
     // Room persistence (download state + history)
     val roomVersion = "2.6.1"

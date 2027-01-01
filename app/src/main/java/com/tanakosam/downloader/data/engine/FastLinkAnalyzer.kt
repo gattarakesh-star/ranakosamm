@@ -8,7 +8,11 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -34,6 +38,11 @@ object FastLinkAnalyzer {
     private const val CONNECT_TIMEOUT_MS = 2500
     private const val READ_TIMEOUT_MS = 3000
     private const val TOTAL_BUDGET_MS = 4500L
+    private const val TWITTER_CONNECT_TIMEOUT_MS = 2200
+    private const val TWITTER_READ_TIMEOUT_MS = 2600
+    private const val TWITTER_ATTEMPT_BUDGET_MS = 3200L
+    private const val TWITTER_TOTAL_BUDGET_MS = 6000L
+    private const val TWITTER_SIZE_CACHE_MAX = 240
     private const val MAX_HTML_BYTES = 2 * 1024 * 1024
     private const val BROWSER_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -47,6 +56,8 @@ object FastLinkAnalyzer {
         "(?:twitter\\.com|x\\.com)/(?:([A-Za-z0-9_]+)/)?status(?:es)?/(\\d+)",
         RegexOption.IGNORE_CASE
     )
+    private val TWITTER_RESOLUTION_REGEX = Regex("""(?:^|/)(\d{2,4})x(\d{2,4})(?:/|$)""")
+    private val twitterSizeCache = ConcurrentHashMap<String, Long>()
     private val META_REGEX = Regex("<meta\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val TITLE_REGEX = Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
     private val VIDEO_TAG_REGEX = Regex("<video\\b[^>]*>", RegexOption.IGNORE_CASE)
@@ -247,49 +258,100 @@ object FastLinkAnalyzer {
 
     // ---- Twitter / X --------------------------------------------------------
 
-    private fun analyzeTwitter(url: String): VideoMeta? {
+    private data class TwitterVariant(
+        val url: String,
+        val height: Int?,
+        val bitrate: Long?,
+        val codec: String?
+    )
+
+    private data class PendingTwitterFormat(
+        val url: String,
+        val videoIndex: Int,
+        val videoCount: Int,
+        val height: Int?,
+        val bitrate: Long?,
+        val durationSeconds: Double?
+    )
+
+    private suspend fun analyzeTwitter(url: String): VideoMeta? {
         val match = TWITTER_STATUS_REGEX.find(url) ?: return null
         val user = match.groupValues[1].takeIf { it.isNotBlank() }
         val id = match.groupValues[2]
-        val endpoint = if (user != null) {
-            "https://api.fxtwitter.com/$user/status/$id"
-        } else {
-            "https://api.fxtwitter.com/status/$id"
-        }
-        val body = httpGet(endpoint, accept = "application/json") ?: return null
-        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val root = fetchTwitterStatus(id, user) ?: return null
         if (root.optInt("code", 200) !in 200..299) return null
-        val tweet = root.optJSONObject("tweet") ?: return null
+        val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status") ?: return null
         val author = tweet.optJSONObject("author")
         val media = tweet.optJSONObject("media")
 
-        val options = ArrayList<FormatOption>()
-        val videos = media?.optJSONArray("videos")
-        if (videos != null) {
-            for (i in 0 until videos.length()) {
-                val v = videos.optJSONObject(i) ?: continue
-                val videoUrl = v.optString("url")
-                if (!videoUrl.startsWith("http")) continue
-                val h = v.optInt("height", 0).takeIf { it > 0 }
-                options += FormatOption(
-                    formatId = "direct:$videoUrl",
-                    label = buildString {
-                        append(if (videos.length() > 1) "Video ${i + 1}" else "Video")
-                        append(" • ")
-                        if (h != null) append("${h}p • ")
-                        append("MP4")
-                    },
-                    ext = "mp4",
-                    height = h,
-                    vcodec = null,
-                    acodec = null,
-                    fileSizeBytes = null,
-                    isAudioOnly = false,
-                    isVideoOnly = false,
-                    sizeIsEstimate = true
+        val videoObjects = ArrayList<JSONObject>()
+        media?.optJSONArray("videos")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { videoObjects += it }
+        }
+        if (videoObjects.isEmpty()) {
+            media?.optJSONArray("all")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val type = item.optString("type").lowercase(Locale.US)
+                    val format = item.optString("format").lowercase(Locale.US)
+                    if (type == "video" || type == "gif" || format.startsWith("video/")) {
+                        videoObjects += item
+                    }
+                }
+            }
+        }
+
+        val pending = ArrayList<PendingTwitterFormat>()
+        val seenUrls = HashSet<String>()
+        var durationSeconds: Double? = null
+        for ((videoIndex, v) in videoObjects.withIndex()) {
+            val duration = v.optDouble("duration", 0.0)
+                .takeIf { it.isFinite() && it > 0.0 }
+            if (durationSeconds == null && duration != null) durationSeconds = duration
+            for (variant in parseTwitterVariants(v)) {
+                if (!seenUrls.add(variant.url)) continue
+                pending += PendingTwitterFormat(
+                    url = variant.url,
+                    videoIndex = videoIndex,
+                    videoCount = videoObjects.size,
+                    height = variant.height,
+                    bitrate = variant.bitrate,
+                    durationSeconds = duration
                 )
             }
         }
+
+        // Twitter exposes progressive MP4s whose exact sizes are not in the JSON. Probe all
+        // variants concurrently with a tiny ranged request; this adds ~0.3-0.5s in parallel and
+        // lets Details show exact sizes instead of "Size: unknown".
+        val sizes = probeTwitterSizes(pending.map { it.url }.distinct())
+        val options = ArrayList<FormatOption>()
+        for (item in pending) {
+            val probedSize = sizes[item.url]
+            val estimatedSize = if (probedSize == null) {
+                estimateTwitterSize(item.bitrate, item.durationSeconds)
+            } else null
+            val size = probedSize ?: estimatedSize
+            val h = item.height
+            options += FormatOption(
+                formatId = "direct:${item.url}",
+                label = buildString {
+                    if (item.videoCount > 1) append("Video ${item.videoIndex + 1} • ")
+                    else append("Video • ")
+                    if (h != null) append("${h}p • ")
+                    append("MP4")
+                },
+                ext = "mp4",
+                height = h,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = size,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = probedSize == null
+            )
+        }
+
         val photos = media?.optJSONArray("photos")
         if (photos != null) {
             for (i in 0 until photos.length()) {
@@ -319,7 +381,8 @@ object FastLinkAnalyzer {
             val name = author?.optString("name")?.trim().orEmpty()
             if (name.isNotBlank()) "Video by $name" else "Twitter video $id"
         }
-        val thumbnail = videos?.optJSONObject(0)?.optString("thumbnail_url")?.takeIf { it.startsWith("http") }
+        val thumbnail = videoObjects.firstOrNull()?.optString("thumbnail_url")
+            ?.takeIf { it.startsWith("http") }
             ?: photos?.optJSONObject(0)?.optString("url")?.takeIf { it.startsWith("http") }
         return meta(
             url = url,
@@ -328,9 +391,157 @@ object FastLinkAnalyzer {
             thumbnail = thumbnail,
             uploader = author?.optString("screen_name")?.takeIf { it.isNotBlank() }
                 ?: author?.optString("name")?.takeIf { it.isNotBlank() },
-            durationSeconds = null,
+            durationSeconds = durationSeconds?.let { (it + 0.5).toLong() }?.takeIf { it > 0 },
             formats = options
         )
+    }
+
+    /**
+     * Fetches fxtwitter metadata with short per-request deadlines and different API forms.
+     * A single transient timeout must not drop the user into the ~6s yt-dlp startup path.
+     */
+    private fun fetchTwitterStatus(id: String, user: String?): JSONObject? {
+        val endpoints = LinkedHashSet<String>()
+        endpoints += "https://api.fxtwitter.com/2/status/$id"
+        if (user != null) {
+            endpoints += "https://api.fxtwitter.com/$user/status/$id"
+            endpoints += "https://api.fxtwitter.com/status/$id"
+        } else {
+            endpoints += "https://api.fxtwitter.com/status/$id"
+        }
+        val deadline = System.currentTimeMillis() + TWITTER_TOTAL_BUDGET_MS
+        for (endpoint in endpoints) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining < 500L) break
+            val attemptBudget = minOf(TWITTER_ATTEMPT_BUDGET_MS, remaining)
+            val body = httpGet(
+                endpoint,
+                accept = "application/json",
+                maxBytes = 512 * 1024,
+                connectTimeoutMs = minOf(TWITTER_CONNECT_TIMEOUT_MS, attemptBudget.toInt()),
+                readTimeoutMs = minOf(TWITTER_READ_TIMEOUT_MS, attemptBudget.toInt()),
+                totalBudgetMs = attemptBudget
+            ) ?: continue
+            val root = runCatching { JSONObject(body) }.getOrNull() ?: continue
+            if (root.optInt("code", 200) !in 200..299) continue
+            val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status") ?: continue
+            if (tweet.length() > 0) return root
+        }
+        return null
+    }
+
+    private fun parseTwitterVariants(video: JSONObject): List<TwitterVariant> {
+        val found = LinkedHashMap<String, TwitterVariant>()
+        val videoHeight = video.optInt("height", 0).takeIf { it > 0 }
+        fun add(rawUrl: String?, bitrateRaw: Long?, codecRaw: String?) {
+            val mediaUrl = rawUrl?.trim().orEmpty()
+            if (!mediaUrl.startsWith("http://") && !mediaUrl.startsWith("https://")) return
+            if (found.containsKey(mediaUrl)) return
+            val path = mediaUrl.substringBefore('?').substringBefore('#')
+            val lowerPath = path.lowercase(Locale.US)
+            if (lowerPath.endsWith(".m3u8") || lowerPath.endsWith(".mpd")) return
+            if (!lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".m4v")) return
+            val dim = TWITTER_RESOLUTION_REGEX.find(path)
+            val height = dim?.groupValues?.getOrNull(2)?.toIntOrNull()?.takeIf { it > 0 }
+            found[mediaUrl] = TwitterVariant(
+                url = mediaUrl,
+                height = height,
+                bitrate = bitrateRaw?.takeIf { it > 0 },
+                codec = codecRaw?.trim()?.takeIf { it.isNotBlank() && it != "none" }
+            )
+        }
+
+        video.optJSONArray("formats")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val f = arr.optJSONObject(i) ?: continue
+                val container = f.optString("container").lowercase(Locale.US)
+                val rawUrl = f.optString("url")
+                val path = rawUrl.substringBefore('?').lowercase(Locale.US)
+                if (container == "mp4" || path.endsWith(".mp4") || path.endsWith(".m4v")) {
+                    add(rawUrl, f.optLong("bitrate", 0L), f.optString("codec"))
+                }
+            }
+        }
+        video.optJSONArray("variants")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val f = arr.optJSONObject(i) ?: continue
+                val contentType = f.optString("content_type").lowercase(Locale.US)
+                val rawUrl = f.optString("url")
+                val path = rawUrl.substringBefore('?').lowercase(Locale.US)
+                if (contentType.contains("video/mp4") || path.endsWith(".mp4") || path.endsWith(".m4v")) {
+                    add(rawUrl, f.optLong("bitrate", 0L), f.optString("codec"))
+                }
+            }
+        }
+        // Top-level url is the best progressive MP4; keep it even if formats/variants are absent.
+        add(video.optString("url"), null, null)
+        val variants = found.values.map { variant ->
+            if (variant.height == null && found.size == 1) variant.copy(height = videoHeight) else variant
+        }.sortedWith(
+            compareByDescending<TwitterVariant> { it.height ?: 0 }
+                .thenByDescending { it.bitrate ?: 0L }
+        )
+        return variants
+    }
+
+    private suspend fun probeTwitterSizes(urls: List<String>): Map<String, Long> {
+        if (urls.isEmpty()) return emptyMap()
+        val result = HashMap<String, Long>()
+        val missing = ArrayList<String>()
+        for (url in urls) {
+            val cached = twitterSizeCache[url]?.takeIf { it > 0 }
+            if (cached != null) result[url] = cached else missing += url
+        }
+        if (missing.isEmpty()) return result
+        val probed = coroutineScope {
+            missing.map { url ->
+                async(Dispatchers.IO) { url to probeTwitterSize(url) }
+            }.awaitAll()
+        }
+        for ((url, size) in probed) {
+            if (size == null || size <= 0) continue
+            if (twitterSizeCache.size >= TWITTER_SIZE_CACHE_MAX) twitterSizeCache.clear()
+            twitterSizeCache[url] = size
+            result[url] = size
+        }
+        return result
+    }
+
+    private fun probeTwitterSize(mediaUrl: String): Long? {
+        val conn = try {
+            (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 1400
+                readTimeout = 1400
+                instanceFollowRedirects = true
+                useCaches = false
+                setRequestProperty("User-Agent", BROWSER_UA)
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Range", "bytes=0-0")
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            when (conn.responseCode) {
+                206 -> conn.getHeaderField("Content-Range")
+                    ?.substringAfterLast('/')?.trim()?.toLongOrNull()?.takeIf { it > 0 }
+                200 -> conn.contentLengthLong.takeIf { it > 0 }
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn.disconnect() }
+        }
+    }
+
+    private fun estimateTwitterSize(bitrate: Long?, durationSeconds: Double?): Long? {
+        if (bitrate == null || bitrate <= 0 || durationSeconds == null || durationSeconds <= 0) {
+            return null
+        }
+        return (bitrate.toDouble() * durationSeconds / 8.0).toLong().takeIf { it > 0 }
     }
 
     // ---- xHamster -----------------------------------------------------------
@@ -748,9 +959,12 @@ object FastLinkAnalyzer {
         urlStr: String,
         accept: String,
         maxBytes: Int = MAX_HTML_BYTES,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        totalBudgetMs: Long = TOTAL_BUDGET_MS
     ): String? {
-        val deadline = System.currentTimeMillis() + TOTAL_BUDGET_MS
+        val deadline = System.currentTimeMillis() + totalBudgetMs
         var current = urlStr
         var redirects = 0
         while (redirects <= 3) {
@@ -759,8 +973,8 @@ object FastLinkAnalyzer {
             val conn = try {
                 (URL(current).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = minOf(CONNECT_TIMEOUT_MS, remaining)
-                    readTimeout = minOf(READ_TIMEOUT_MS, remaining)
+                    connectTimeout = minOf(connectTimeoutMs, remaining)
+                    readTimeout = minOf(readTimeoutMs, remaining)
                     instanceFollowRedirects = false
                     useCaches = false
                     setRequestProperty("User-Agent", BROWSER_UA)

@@ -839,7 +839,7 @@ fun SettingsScreen(
                                 if (info != null) {
                                     appUpdate = info
                                     showAppUpdateDialog = true
-                                    val size = info.apkSizeBytes
+                                    val size = info.updateSizeBytes
                                     appCheckMessage = if (size != null && size > 0L) {
                                         "Update available: ${info.versionName} (${formatBytes(size)})"
                                     } else {

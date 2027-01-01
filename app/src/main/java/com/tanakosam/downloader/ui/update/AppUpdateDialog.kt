@@ -55,7 +55,7 @@ fun AppUpdateDialog(
     var verifying by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(-1) }
     var downloadedBytes by remember { mutableStateOf(0L) }
-    var totalBytes by remember { mutableStateOf(info.apkSizeBytes ?: -1L) }
+    var totalBytes by remember { mutableStateOf(info.updateSizeBytes ?: -1L) }
     var status by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -88,14 +88,15 @@ fun AppUpdateDialog(
         control.clearPause()
         downloading = true
         paused = false
-        status = "Downloading update…"
+        status = "Preparing update…"
         scope.launch {
             val result = withContext(Dispatchers.IO) {
-                manager.downloadApk(
-                    url = info.apkUrl,
-                    versionName = info.versionName,
-                    expectedSizeBytes = info.apkSizeBytes,
-                    control = control
+                manager.downloadUpdate(
+                    info = info,
+                    control = control,
+                    onStatus = { text ->
+                        mainHandler.post { if (downloading) status = text }
+                    }
                 ) { done, total ->
                     mainHandler.post {
                         downloadedBytes = done
@@ -172,7 +173,7 @@ fun AppUpdateDialog(
         error = null
         progress = 0
         downloadedBytes = 0L
-        totalBytes = info.apkSizeBytes ?: -1L
+        totalBytes = info.updateSizeBytes ?: -1L
         paused = false
         control.reset()
         launchDownload()
@@ -205,15 +206,27 @@ fun AppUpdateDialog(
                     "Tana Kosam ${info.versionName} is available (you have ${BuildConfig.VERSION_NAME}).",
                     fontSize = 14.sp
                 )
-                val sizeBytes = info.apkSizeBytes
+                val sizeBytes = info.updateSizeBytes
                 if (sizeBytes != null && sizeBytes > 0L) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Update size: ${formatBytes(sizeBytes)}",
+                        if (info.patch != null) {
+                            "Small update size: ${formatBytes(sizeBytes)}"
+                        } else {
+                            "Update size: ${formatBytes(sizeBytes)}"
+                        },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary
                     )
+                    if (info.patch != null) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "No full APK download needed. The new APK is rebuilt and verified on your device.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 val points = remember(info.changelog) { briefChangelogPoints(info.changelog) }
                 if (points.isNotEmpty()) {
