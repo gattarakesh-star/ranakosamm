@@ -8,6 +8,7 @@ import com.tanakosam.downloader.data.cloud.CloudManager
 import com.tanakosam.downloader.data.db.AppDatabase
 import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.drive.DriveManager
+import com.tanakosam.downloader.data.engine.FastLinkAnalyzer
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.engine.YtDlpEngineImpl
 import com.tanakosam.downloader.data.settings.AppIconManager
@@ -38,6 +39,9 @@ class TanaKosamApp : Application() {
         CloudManager.init(applicationContext)
         appScope.launch {
             DriveManager.refreshStatus()
+        }
+        appScope.launch(Dispatchers.IO) {
+            runCatching { FastLinkAnalyzer.prewarmTwitterGuestToken() }
         }
         appScope.launch {
             InstallTracker.pingIfNeeded(applicationContext)

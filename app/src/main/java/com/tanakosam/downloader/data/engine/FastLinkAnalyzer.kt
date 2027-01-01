@@ -2,11 +2,14 @@ package com.tanakosam.downloader.data.engine
 
 import android.net.Uri
 import android.util.Log
+import com.tanakosam.downloader.TanaKosamApp
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.domain.model.VideoMeta
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -38,11 +42,22 @@ object FastLinkAnalyzer {
     private const val CONNECT_TIMEOUT_MS = 2500
     private const val READ_TIMEOUT_MS = 3000
     private const val TOTAL_BUDGET_MS = 4500L
-    private const val TWITTER_CONNECT_TIMEOUT_MS = 2200
-    private const val TWITTER_READ_TIMEOUT_MS = 2600
-    private const val TWITTER_ATTEMPT_BUDGET_MS = 3200L
-    private const val TWITTER_TOTAL_BUDGET_MS = 6000L
+    private const val TWITTER_CONNECT_TIMEOUT_MS = 1200
+    private const val TWITTER_READ_TIMEOUT_MS = 1500
+    private const val TWITTER_GRAPHQL_TOTAL_BUDGET_MS = 2600L
+    private const val TWITTER_ATTEMPT_BUDGET_MS = 2200L
+    private const val TWITTER_TOTAL_BUDGET_MS = 4000L
+    private const val TWITTER_PROBE_BUDGET_MS = 750L
+    private const val TWITTER_PROBE_TIMEOUT_MS = 700
     private const val TWITTER_SIZE_CACHE_MAX = 240
+    private const val TWITTER_GUEST_ACTIVATE_URL = "https://api.x.com/1.1/guest/activate.json"
+    private const val TWITTER_GRAPHQL_ENDPOINT =
+        "https://x.com/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId"
+    private const val TWITTER_GUEST_TOKEN_FILE = "twitter_guest_token.txt"
+    private const val TWITTER_PUBLIC_BEARER =
+        "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+    private const val TWITTER_GRAPHQL_FEATURES =
+        "{\"creator_subscriptions_tweet_preview_api_enabled\":true,\"tweetypie_unmention_optimization_enabled\":true,\"responsive_web_edit_tweet_api_enabled\":true,\"graphql_is_translatable_rweb_tweet_is_translatable_enabled\":true,\"view_counts_everywhere_api_enabled\":true,\"longform_notetweets_consumption_enabled\":true,\"responsive_web_twitter_article_tweet_consumption_enabled\":false,\"tweet_awards_web_tipping_enabled\":false,\"freedom_of_speech_not_reach_fetch_enabled\":true,\"standardized_nudges_misinfo\":true,\"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled\":true,\"longform_notetweets_rich_text_read_enabled\":true,\"longform_notetweets_inline_media_enabled\":true,\"responsive_web_graphql_exclude_directive_enabled\":true,\"verified_phone_label_enabled\":false,\"responsive_web_media_download_video_enabled\":false,\"responsive_web_graphql_skip_user_profile_image_extensions_enabled\":false,\"responsive_web_graphql_timeline_navigation_enabled\":true,\"responsive_web_enhance_cards_enabled\":false}"
     private const val MAX_HTML_BYTES = 2 * 1024 * 1024
     private const val BROWSER_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -57,7 +72,11 @@ object FastLinkAnalyzer {
         RegexOption.IGNORE_CASE
     )
     private val TWITTER_RESOLUTION_REGEX = Regex("""(?:^|/)(\d{2,4})x(\d{2,4})(?:/|$)""")
+    private val TWITTER_TOKEN_REGEX = Regex("[A-Za-z0-9_-]{8,128}")
     private val twitterSizeCache = ConcurrentHashMap<String, Long>()
+    private val twitterGuestTokenLock = Any()
+    @Volatile private var cachedTwitterGuestToken: String? = null
+    @Volatile private var twitterGuestTokenLoaded = false
     private val META_REGEX = Regex("<meta\\b[^>]*>", RegexOption.IGNORE_CASE)
     private val TITLE_REGEX = Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
     private val VIDEO_TAG_REGEX = Regex("<video\\b[^>]*>", RegexOption.IGNORE_CASE)
@@ -265,6 +284,21 @@ object FastLinkAnalyzer {
         val codec: String?
     )
 
+    private data class TwitterVideo(
+        val variants: List<TwitterVariant>,
+        val durationSeconds: Double?,
+        val originalHeight: Int?,
+        val thumbnail: String?
+    )
+
+    private data class TwitterPost(
+        val text: String,
+        val authorName: String?,
+        val authorHandle: String?,
+        val videos: List<TwitterVideo>,
+        val photos: List<String>
+    )
+
     private data class PendingTwitterFormat(
         val url: String,
         val videoIndex: Int,
@@ -278,129 +312,259 @@ object FastLinkAnalyzer {
         val match = TWITTER_STATUS_REGEX.find(url) ?: return null
         val user = match.groupValues[1].takeIf { it.isNotBlank() }
         val id = match.groupValues[2]
-        val root = fetchTwitterStatus(id, user) ?: return null
-        if (root.optInt("code", 200) !in 200..299) return null
-        val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status") ?: return null
-        val author = tweet.optJSONObject("author")
-        val media = tweet.optJSONObject("media")
+        // X's own GraphQL endpoint answers in ~0.2s once a guest token is cached (the token
+        // itself takes ~0.4s on first use and is persisted). fxtwitter is only a fallback:
+        // its cold fetch can stall for several seconds.
+        val post = fetchTwitterGraphql(id) ?: fetchTwitterFx(id, user) ?: return null
+        return buildTwitterMeta(url, id, post)
+    }
 
-        val videoObjects = ArrayList<JSONObject>()
-        media?.optJSONArray("videos")?.let { arr ->
-            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { videoObjects += it }
-        }
-        if (videoObjects.isEmpty()) {
-            media?.optJSONArray("all")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val type = item.optString("type").lowercase(Locale.US)
-                    val format = item.optString("format").lowercase(Locale.US)
-                    if (type == "video" || type == "gif" || format.startsWith("video/")) {
-                        videoObjects += item
+    private fun twitterGuestTokenFile(): File =
+        File(TanaKosamApp.instance.filesDir, TWITTER_GUEST_TOKEN_FILE)
+
+    private fun loadCachedTwitterGuestToken(): String? {
+        if (twitterGuestTokenLoaded) return cachedTwitterGuestToken
+        synchronized(twitterGuestTokenLock) {
+            if (!twitterGuestTokenLoaded) {
+                cachedTwitterGuestToken = runCatching {
+                    val file = twitterGuestTokenFile()
+                    if (!file.isFile) null else file.readText().trim().takeIf {
+                        TWITTER_TOKEN_REGEX.matches(it)
                     }
-                }
+                }.getOrNull()
+                twitterGuestTokenLoaded = true
             }
         }
+        return cachedTwitterGuestToken
+    }
 
-        val pending = ArrayList<PendingTwitterFormat>()
-        val seenUrls = HashSet<String>()
-        var durationSeconds: Double? = null
-        for ((videoIndex, v) in videoObjects.withIndex()) {
-            val duration = v.optDouble("duration", 0.0)
-                .takeIf { it.isFinite() && it > 0.0 }
-            if (durationSeconds == null && duration != null) durationSeconds = duration
-            for (variant in parseTwitterVariants(v)) {
-                if (!seenUrls.add(variant.url)) continue
-                pending += PendingTwitterFormat(
-                    url = variant.url,
-                    videoIndex = videoIndex,
-                    videoCount = videoObjects.size,
-                    height = variant.height,
-                    bitrate = variant.bitrate,
-                    durationSeconds = duration
-                )
+    private fun saveCachedTwitterGuestToken(token: String?) {
+        synchronized(twitterGuestTokenLock) {
+            cachedTwitterGuestToken = token
+            twitterGuestTokenLoaded = true
+            runCatching {
+                val file = twitterGuestTokenFile()
+                if (token == null) file.delete() else file.writeText(token)
             }
         }
+    }
 
-        // Twitter exposes progressive MP4s whose exact sizes are not in the JSON. Probe all
-        // variants concurrently with a tiny ranged request; this adds ~0.3-0.5s in parallel and
-        // lets Details show exact sizes instead of "Size: unknown".
-        val sizes = probeTwitterSizes(pending.map { it.url }.distinct())
-        val options = ArrayList<FormatOption>()
-        for (item in pending) {
-            val probedSize = sizes[item.url]
-            val estimatedSize = if (probedSize == null) {
-                estimateTwitterSize(item.bitrate, item.durationSeconds)
-            } else null
-            val size = probedSize ?: estimatedSize
-            val h = item.height
-            options += FormatOption(
-                formatId = "direct:${item.url}",
-                label = buildString {
-                    if (item.videoCount > 1) append("Video ${item.videoIndex + 1} • ")
-                    else append("Video • ")
-                    if (h != null) append("${h}p • ")
-                    append("MP4")
-                },
-                ext = "mp4",
-                height = h,
-                vcodec = null,
-                acodec = null,
-                fileSizeBytes = size,
-                isAudioOnly = false,
-                isVideoOnly = false,
-                sizeIsEstimate = probedSize == null
+    private fun twitterGuestToken(forceRefresh: Boolean, deadline: Long): String? {
+        if (!forceRefresh) loadCachedTwitterGuestToken()?.let { return it }
+        synchronized(twitterGuestTokenLock) {
+            if (!forceRefresh) loadCachedTwitterGuestToken()?.let { return it }
+            val fresh = activateTwitterGuestToken(deadline) ?: return null
+            cachedTwitterGuestToken = fresh
+            twitterGuestTokenLoaded = true
+            runCatching { twitterGuestTokenFile().writeText(fresh) }
+            return fresh
+        }
+    }
+
+    private fun activateTwitterGuestToken(deadline: Long): String? {
+        val remaining = (deadline - System.currentTimeMillis()).toInt()
+        if (remaining < 250) return null
+        var conn: HttpURLConnection? = null
+        return try {
+            val connection = (URL(TWITTER_GUEST_ACTIVATE_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = minOf(1200, remaining)
+                readTimeout = minOf(1200, remaining)
+                instanceFollowRedirects = false
+                useCaches = false
+                doOutput = true
+                setRequestProperty("User-Agent", BROWSER_UA)
+                setRequestProperty("Authorization", "Bearer $TWITTER_PUBLIC_BEARER")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            }
+            conn = connection
+            connection.outputStream.use { }
+            if (connection.responseCode !in 200..299) return null
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            JSONObject(text).optString("guest_token").trim().takeIf {
+                TWITTER_TOKEN_REGEX.matches(it)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /** Warms the cached X guest token in the background so the first X analysis is fast. */
+    fun prewarmTwitterGuestToken() {
+        runCatching {
+            twitterGuestToken(
+                forceRefresh = false,
+                deadline = System.currentTimeMillis() + TWITTER_GRAPHQL_TOTAL_BUDGET_MS
             )
         }
+    }
 
-        val photos = media?.optJSONArray("photos")
-        if (photos != null) {
-            for (i in 0 until photos.length()) {
-                val p = photos.optJSONObject(i) ?: continue
-                val photoUrl = p.optString("url")
-                if (!photoUrl.startsWith("http")) continue
-                val ext = imageExtension(photoUrl)
-                options += FormatOption(
-                    formatId = "image:$photoUrl",
-                    label = if (photos.length() > 1) "Image ${i + 1} • ${ext.uppercase(Locale.US)}"
-                    else "Image • ${ext.uppercase(Locale.US)}",
-                    ext = ext,
-                    height = null,
-                    vcodec = null,
-                    acodec = null,
-                    fileSizeBytes = null,
-                    isAudioOnly = false,
-                    isVideoOnly = false,
-                    sizeIsEstimate = true,
-                    isImage = true
-                )
+    private fun fetchTwitterGraphql(id: String): TwitterPost? {
+        val deadline = System.currentTimeMillis() + TWITTER_GRAPHQL_TOTAL_BUDGET_MS
+        val token = twitterGuestToken(forceRefresh = false, deadline = deadline)
+            ?: twitterGuestToken(forceRefresh = true, deadline = deadline)
+            ?: return null
+        var body = fetchTwitterGraphqlBody(id, token, deadline)
+        if (body == null && System.currentTimeMillis() + 350L < deadline) {
+            // Cached guest tokens can expire. Refresh once and retry the same request.
+            val fresh = twitterGuestToken(forceRefresh = true, deadline = deadline)
+            if (fresh != null && fresh != token) {
+                body = fetchTwitterGraphqlBody(id, fresh, deadline)
             }
         }
-        if (options.isEmpty()) return null
-        val text = tweet.optString("text").trim().lineSequence().firstOrNull()?.trim().orEmpty()
-        val title = text.take(90).ifBlank {
-            val name = author?.optString("name")?.trim().orEmpty()
-            if (name.isNotBlank()) "Video by $name" else "Twitter video $id"
-        }
-        val thumbnail = videoObjects.firstOrNull()?.optString("thumbnail_url")
-            ?.takeIf { it.startsWith("http") }
-            ?: photos?.optJSONObject(0)?.optString("url")?.takeIf { it.startsWith("http") }
-        return meta(
-            url = url,
-            id = id,
-            title = title,
-            thumbnail = thumbnail,
-            uploader = author?.optString("screen_name")?.takeIf { it.isNotBlank() }
-                ?: author?.optString("name")?.takeIf { it.isNotBlank() },
-            durationSeconds = durationSeconds?.let { (it + 0.5).toLong() }?.takeIf { it > 0 },
-            formats = options
+        if (body == null) return null
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        return parseTwitterGraphql(root)
+    }
+
+    private fun fetchTwitterGraphqlBody(id: String, guestToken: String, deadline: Long): String? {
+        val remaining = (deadline - System.currentTimeMillis()).toInt()
+        if (remaining < 150) return null
+        val variables = URLEncoder.encode(
+            "{\"tweetId\":\"$id\",\"withCommunity\":false," +
+                "\"includePromotedContent\":false,\"withVoice\":false}",
+            "UTF-8"
+        )
+        val features = URLEncoder.encode(TWITTER_GRAPHQL_FEATURES, "UTF-8")
+        val fieldToggles = URLEncoder.encode(
+            "{\"withArticleRichContentState\":false}",
+            "UTF-8"
+        )
+        val endpoint = "$TWITTER_GRAPHQL_ENDPOINT?variables=$variables" +
+            "&features=$features&fieldToggles=$fieldToggles"
+        return httpGet(
+            endpoint,
+            accept = "application/json",
+            maxBytes = 1024 * 1024,
+            headers = mapOf(
+                "Authorization" to "Bearer $TWITTER_PUBLIC_BEARER",
+                "x-guest-token" to guestToken
+            ),
+            connectTimeoutMs = minOf(TWITTER_CONNECT_TIMEOUT_MS, remaining),
+            readTimeoutMs = minOf(TWITTER_READ_TIMEOUT_MS, remaining),
+            totalBudgetMs = remaining.toLong()
         )
     }
 
-    /**
-     * Fetches fxtwitter metadata with short per-request deadlines and different API forms.
-     * A single transient timeout must not drop the user into the ~6s yt-dlp startup path.
-     */
-    private fun fetchTwitterStatus(id: String, user: String?): JSONObject? {
+    private fun parseTwitterGraphql(root: JSONObject): TwitterPost? {
+        val data = root.optJSONObject("data") ?: return null
+        val result = data.optJSONObject("tweetResult")?.optJSONObject("result") ?: return null
+        val outerResult = unwrapTwitterResult(result)
+        val outerLegacy = outerResult.optJSONObject("legacy") ?: return null
+        val retweetedResult = outerLegacy.optJSONObject("retweeted_status_result")
+            ?.optJSONObject("result")
+            ?.let { unwrapTwitterResult(it) }
+        val targetResult = if (twitterMediaArray(outerLegacy) != null || retweetedResult == null) {
+            outerResult
+        } else retweetedResult
+        val targetLegacy = targetResult.optJSONObject("legacy") ?: outerLegacy
+        val mediaArray = twitterMediaArray(targetLegacy) ?: twitterMediaArray(outerLegacy)
+        val parsedMedia = parseGraphqlTwitterMedia(mediaArray)
+        val videos = parsedMedia.first
+        val photos = parsedMedia.second
+        if (videos.isEmpty() && photos.isEmpty()) return null
+
+        val userResult = targetResult.optJSONObject("core")
+            ?.optJSONObject("user_results")?.optJSONObject("result")
+            ?: outerResult.optJSONObject("core")
+                ?.optJSONObject("user_results")?.optJSONObject("result")
+        val userLegacy = userResult?.optJSONObject("legacy")
+        val userCore = userResult?.optJSONObject("core")
+        val authorName = userLegacy?.optString("name")?.trim()?.takeIf { it.isNotBlank() }
+            ?: userCore?.optString("name")?.trim()?.takeIf { it.isNotBlank() }
+        val authorHandle = userLegacy?.optString("screen_name")?.trim()?.takeIf { it.isNotBlank() }
+            ?: userCore?.optString("screen_name")?.trim()?.takeIf { it.isNotBlank() }
+        val text = targetLegacy.optString("full_text").trim()
+            .ifBlank { outerLegacy.optString("full_text").trim() }
+        return TwitterPost(text, authorName, authorHandle, videos, photos)
+    }
+
+    private fun unwrapTwitterResult(result: JSONObject): JSONObject {
+        if (result.optString("__typename") == "TweetWithVisibilityResults") {
+            result.optJSONObject("tweet")?.let { return it }
+        }
+        return result
+    }
+
+    private fun twitterMediaArray(legacy: JSONObject): JSONArray? {
+        val extended = legacy.optJSONObject("extended_entities")?.optJSONArray("media")
+        if (extended != null && extended.length() > 0) return extended
+        val entities = legacy.optJSONObject("entities")?.optJSONArray("media")
+        if (entities != null && entities.length() > 0) return entities
+        return null
+    }
+
+    private fun parseGraphqlTwitterMedia(
+        array: JSONArray?
+    ): Pair<List<TwitterVideo>, List<String>> {
+        val videos = ArrayList<TwitterVideo>()
+        val photos = ArrayList<String>()
+        if (array == null) return videos to photos
+        for (i in 0 until array.length()) {
+            val media = array.optJSONObject(i) ?: continue
+            val type = media.optString("type").lowercase(Locale.US)
+            val mediaUrl = media.optString("media_url_https").trim()
+                .takeIf { it.startsWith("http") }
+                ?: media.optString("media_url").trim().takeIf { it.startsWith("http") }
+            if (type == "photo") {
+                if (mediaUrl != null) photos += mediaUrl
+                continue
+            }
+            val videoInfo = media.optJSONObject("video_info") ?: continue
+            val durationSeconds = videoInfo.optLong("duration_millis", 0L)
+                .takeIf { it > 0L }?.let { it / 1000.0 }
+            val originalHeight = media.optJSONObject("original_info")
+                ?.optInt("height", 0)?.takeIf { it > 0 }
+            val byUrl = LinkedHashMap<String, TwitterVariant>()
+            videoInfo.optJSONArray("variants")?.let { arr ->
+                for (j in 0 until arr.length()) {
+                    val variant = arr.optJSONObject(j) ?: continue
+                    val variantUrl = variant.optString("url").trim()
+                    if (!variantUrl.startsWith("http://") &&
+                        !variantUrl.startsWith("https://")
+                    ) continue
+                    val contentType = variant.optString("content_type").lowercase(Locale.US)
+                    val path = variantUrl.substringBefore('?').substringBefore('#')
+                    val lowerPath = path.lowercase(Locale.US)
+                    if (!contentType.contains("mp4") &&
+                        !lowerPath.endsWith(".mp4") && !lowerPath.endsWith(".m4v")
+                    ) continue
+                    val dim = TWITTER_RESOLUTION_REGEX.find(path)
+                    val height = dim?.groupValues?.getOrNull(2)?.toIntOrNull()?.takeIf { it > 0 }
+                    byUrl.putIfAbsent(
+                        variantUrl,
+                        TwitterVariant(
+                            url = variantUrl,
+                            height = height,
+                            bitrate = variant.optLong("bitrate", 0L).takeIf { it > 0L },
+                            codec = null
+                        )
+                    )
+                }
+            }
+            if (byUrl.isEmpty()) continue
+            val variants = byUrl.values.map { variant ->
+                if (variant.height == null && byUrl.size == 1) {
+                    variant.copy(height = originalHeight)
+                } else variant
+            }.sortedWith(
+                compareByDescending<TwitterVariant> { it.height ?: 0 }
+                    .thenByDescending { it.bitrate ?: 0L }
+            )
+            videos += TwitterVideo(
+                variants = variants,
+                durationSeconds = durationSeconds,
+                originalHeight = originalHeight,
+                thumbnail = mediaUrl
+            )
+        }
+        return videos to photos
+    }
+
+    private fun fetchTwitterFx(id: String, user: String?): TwitterPost? {
         val endpoints = LinkedHashSet<String>()
         endpoints += "https://api.fxtwitter.com/2/status/$id"
         if (user != null) {
@@ -424,10 +588,76 @@ object FastLinkAnalyzer {
             ) ?: continue
             val root = runCatching { JSONObject(body) }.getOrNull() ?: continue
             if (root.optInt("code", 200) !in 200..299) continue
-            val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status") ?: continue
-            if (tweet.length() > 0) return root
+            val post = parseTwitterFx(root) ?: continue
+            if (post.videos.isNotEmpty() || post.photos.isNotEmpty()) return post
         }
         return null
+    }
+
+    private fun parseTwitterFx(root: JSONObject): TwitterPost? {
+        val tweet = root.optJSONObject("tweet") ?: root.optJSONObject("status") ?: return null
+        val author = tweet.optJSONObject("author")
+        val media = tweet.optJSONObject("media")
+        val videos = ArrayList<TwitterVideo>()
+        val seenVideos = HashSet<String>()
+        fun addVideoObject(video: JSONObject) {
+            val key = video.optString("id").trim().ifBlank { video.optString("url").trim() }
+            if (key.isNotBlank() && !seenVideos.add(key)) return
+            val variants = parseTwitterVariants(video)
+            if (variants.isEmpty()) return
+            val duration = video.optDouble("duration", 0.0)
+                .takeIf { it.isFinite() && it > 0.0 }
+            val height = video.optInt("height", 0).takeIf { it > 0 }
+            val thumbnail = video.optString("thumbnail_url").trim()
+                .takeIf { it.startsWith("http") }
+            videos += TwitterVideo(
+                variants = variants,
+                durationSeconds = duration,
+                originalHeight = height,
+                thumbnail = thumbnail
+            )
+        }
+        media?.optJSONArray("videos")?.let { arr ->
+            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { addVideoObject(it) }
+        }
+        if (videos.isEmpty()) {
+            media?.optJSONArray("all")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val type = item.optString("type").lowercase(Locale.US)
+                    val format = item.optString("format").lowercase(Locale.US)
+                    if (type == "video" || type == "gif" || format.startsWith("video/")) {
+                        addVideoObject(item)
+                    }
+                }
+            }
+        }
+        val photoUrls = LinkedHashSet<String>()
+        media?.optJSONArray("photos")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val p = arr.optJSONObject(i) ?: continue
+                val photoUrl = p.optString("url").trim()
+                if (photoUrl.startsWith("http")) photoUrls += photoUrl
+            }
+        }
+        if (photoUrls.isEmpty()) {
+            media?.optJSONArray("all")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (item.optString("type").lowercase(Locale.US) == "photo") {
+                        val photoUrl = item.optString("url").trim()
+                        if (photoUrl.startsWith("http")) photoUrls += photoUrl
+                    }
+                }
+            }
+        }
+        return TwitterPost(
+            text = tweet.optString("text").trim(),
+            authorName = author?.optString("name")?.trim()?.takeIf { it.isNotBlank() },
+            authorHandle = author?.optString("screen_name")?.trim()?.takeIf { it.isNotBlank() },
+            videos = videos,
+            photos = photoUrls.toList()
+        )
     }
 
     private fun parseTwitterVariants(video: JSONObject): List<TwitterVariant> {
@@ -476,12 +706,106 @@ object FastLinkAnalyzer {
         // Top-level url is the best progressive MP4; keep it even if formats/variants are absent.
         add(video.optString("url"), null, null)
         val variants = found.values.map { variant ->
-            if (variant.height == null && found.size == 1) variant.copy(height = videoHeight) else variant
+            if (variant.height == null && found.size == 1) {
+                variant.copy(height = videoHeight)
+            } else variant
         }.sortedWith(
             compareByDescending<TwitterVariant> { it.height ?: 0 }
                 .thenByDescending { it.bitrate ?: 0L }
         )
         return variants
+    }
+
+    private suspend fun buildTwitterMeta(url: String, id: String, post: TwitterPost): VideoMeta? {
+        val pending = ArrayList<PendingTwitterFormat>()
+        val seenUrls = HashSet<String>()
+        var durationSeconds: Double? = null
+        for ((videoIndex, video) in post.videos.withIndex()) {
+            if (durationSeconds == null && video.durationSeconds != null) {
+                durationSeconds = video.durationSeconds
+            }
+            for (variant in video.variants) {
+                if (!seenUrls.add(variant.url)) continue
+                pending += PendingTwitterFormat(
+                    url = variant.url,
+                    videoIndex = videoIndex,
+                    videoCount = post.videos.size,
+                    height = variant.height ?: video.originalHeight,
+                    bitrate = variant.bitrate,
+                    durationSeconds = video.durationSeconds
+                )
+            }
+        }
+
+        // Twitter's metadata does not include MP4 file sizes. Probe all variants concurrently
+        // with a tiny ranged request, but cap the total wait so a slow CDN never delays the
+        // format list; any missed variant falls back to bitrate × duration.
+        val sizes = probeTwitterSizes(pending.map { it.url }.distinct())
+        val options = ArrayList<FormatOption>()
+        for (item in pending) {
+            val probedSize = sizes[item.url]
+            val estimatedSize = if (probedSize == null) {
+                estimateTwitterSize(item.bitrate, item.durationSeconds)
+            } else null
+            val size = probedSize ?: estimatedSize
+            val height = item.height
+            options += FormatOption(
+                formatId = "direct:${item.url}",
+                label = buildString {
+                    if (item.videoCount > 1) append("Video ${item.videoIndex + 1} • ")
+                    else append("Video • ")
+                    if (height != null) append("${height}p • ")
+                    append("MP4")
+                },
+                ext = "mp4",
+                height = height,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = size,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = probedSize == null
+            )
+        }
+
+        for ((index, photoUrl) in post.photos.withIndex()) {
+            val ext = imageExtension(photoUrl)
+            options += FormatOption(
+                formatId = "image:$photoUrl",
+                label = if (post.photos.size > 1) {
+                    "Image ${index + 1} • ${ext.uppercase(Locale.US)}"
+                } else {
+                    "Image • ${ext.uppercase(Locale.US)}"
+                },
+                ext = ext,
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = true,
+                isImage = true
+            )
+        }
+        if (options.isEmpty()) return null
+
+        val textLine = post.text.lineSequence().firstOrNull()?.trim().orEmpty()
+        val title = textLine.take(90).ifBlank {
+            val name = post.authorName.orEmpty()
+            if (name.isNotBlank()) "Video by $name" else "Twitter video $id"
+        }
+        val thumbnail = post.videos.firstOrNull()?.thumbnail?.takeIf { it.startsWith("http") }
+            ?: post.photos.firstOrNull()
+        return meta(
+            url = url,
+            id = id,
+            title = title,
+            thumbnail = thumbnail,
+            uploader = post.authorHandle ?: post.authorName,
+            durationSeconds = durationSeconds?.let { (it + 0.5).toLong() }?.takeIf { it > 0 },
+            formats = options
+        )
     }
 
     private suspend fun probeTwitterSizes(urls: List<String>): Map<String, Long> {
@@ -493,11 +817,13 @@ object FastLinkAnalyzer {
             if (cached != null) result[url] = cached else missing += url
         }
         if (missing.isEmpty()) return result
-        val probed = coroutineScope {
-            missing.map { url ->
-                async(Dispatchers.IO) { url to probeTwitterSize(url) }
-            }.awaitAll()
-        }
+        val probed = withTimeoutOrNull(TWITTER_PROBE_BUDGET_MS) {
+            coroutineScope {
+                missing.map { url ->
+                    async(Dispatchers.IO) { url to probeTwitterSize(url) }
+                }.awaitAll()
+            }
+        }.orEmpty()
         for ((url, size) in probed) {
             if (size == null || size <= 0) continue
             if (twitterSizeCache.size >= TWITTER_SIZE_CACHE_MAX) twitterSizeCache.clear()
@@ -511,8 +837,8 @@ object FastLinkAnalyzer {
         val conn = try {
             (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 1400
-                readTimeout = 1400
+                connectTimeout = TWITTER_PROBE_TIMEOUT_MS
+                readTimeout = TWITTER_PROBE_TIMEOUT_MS
                 instanceFollowRedirects = true
                 useCaches = false
                 setRequestProperty("User-Agent", BROWSER_UA)
