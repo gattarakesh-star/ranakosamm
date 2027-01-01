@@ -11,6 +11,8 @@ import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.engine.FastLinkAnalyzer
 import com.tanakosam.downloader.data.engine.YtDlpEngine
 import com.tanakosam.downloader.data.engine.YtDlpEngineImpl
+import com.tanakosam.downloader.data.live.LiveRecordingScheduler
+import com.tanakosam.downloader.data.live.LiveRecordingStore
 import com.tanakosam.downloader.data.settings.AppIconManager
 import com.tanakosam.downloader.data.settings.SettingsRepository
 import com.tanakosam.downloader.data.stats.InstallTracker
@@ -37,6 +39,9 @@ class TanaKosamApp : Application() {
         DownloadManager.init(applicationContext)
         DriveManager.init(applicationContext)
         CloudManager.init(applicationContext)
+        LiveRecordingStore.init(applicationContext)
+        runCatching { LiveRecordingScheduler.restoreAll(applicationContext) }
+            .onFailure { Log.w("TanaKosamApp", "Live schedule restore failed: ${it.message}") }
         appScope.launch {
             DriveManager.refreshStatus()
         }

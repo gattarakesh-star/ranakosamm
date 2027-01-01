@@ -91,6 +91,21 @@ object FastLinkAnalyzer {
     /** HTML already fetched by the direct-link probe, so generic analysis avoids a second request. */
     data class PageHtml(val url: String, val html: String)
 
+    private data class HttpText(val url: String, val body: String)
+
+    private data class HlsStreamVariant(
+        val url: String,
+        val bandwidth: Long,
+        val height: Int?,
+        val codecs: String?
+    )
+
+    /** True for direct HLS playlist links (`.m3u8` / `.m3u`). */
+    fun looksLikeHlsUrl(rawUrl: String): Boolean {
+        val lower = rawUrl.trim().substringBefore('?').substringBefore('#').lowercase(Locale.US)
+        return lower.endsWith(".m3u8") || lower.endsWith(".m3u")
+    }
+
     suspend fun analyze(rawUrl: String, prefetchedPage: PageHtml? = null): VideoMeta? =
         withContext(Dispatchers.IO) {
         val url = rawUrl.trim()
@@ -103,6 +118,7 @@ object FastLinkAnalyzer {
         val started = System.currentTimeMillis()
         val meta = try {
             when {
+                looksLikeHlsUrl(url) -> analyzeHls(url)
                 InstagramImageExtractor.isInstagramUrl(url) -> analyzeInstagram(url)
                 host == "dailymotion.com" || host.endsWith(".dailymotion.com") ||
                     host == "dai.ly" -> analyzeDailymotion(url)
@@ -125,6 +141,232 @@ object FastLinkAnalyzer {
             )
         }
         meta
+    }
+
+    // ---- Direct HLS (live m3u8) ---------------------------------------------
+
+    /**
+     * Reads a direct HLS playlist (live m3u8/m3u): detects whether it is live, and exposes
+     * each master-playlist variant as a quality option backed by the native ffmpeg pipeline.
+     * The first variant is checked for `#EXT-X-ENDLIST` so VOD playlists stay download-only
+     * while live playlists can be scheduled for recording.
+     */
+    private fun analyzeHls(url: String): VideoMeta? {
+        val master = httpGetText(
+            url,
+            accept = "application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*",
+            maxBytes = 2 * 1024 * 1024,
+            headers = mapOf("Referer" to url)
+        ) ?: return null
+        val body = master.body.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (!body.startsWith("#EXTM3U")) return null
+        val finalUrl = master.url.ifBlank { url }
+
+        val variants = parseHlsStreamVariants(body, finalUrl)
+        val externalAudio = hasExternalHlsAudio(body)
+
+        // Verify liveness from a media playlist (either the direct media playlist or the first
+        // variant under a master playlist).
+        val sampleTexts = ArrayList<String>()
+        if (variants.isEmpty()) {
+            sampleTexts += body
+        } else {
+            for (variant in variants.take(3)) {
+                val media = httpGetText(
+                    variant.url,
+                    accept = "application/vnd.apple.mpegurl,application/x-mpegURL,text/plain,*/*",
+                    maxBytes = 2 * 1024 * 1024,
+                    headers = mapOf("Referer" to finalUrl)
+                )
+                if (media != null && media.body.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                        .startsWith("#EXTM3U")
+                ) {
+                    sampleTexts += media.body
+                    break
+                }
+            }
+        }
+        val sampleText = sampleTexts.firstOrNull() ?: ""
+        val live = sampleText.isNotEmpty() && isLiveHlsPlaylist(sampleText)
+        val durationSeconds = if (live) null else hlsDurationSeconds(sampleText)
+
+        val options = ArrayList<FormatOption>()
+        if (variants.isNotEmpty() && !externalAudio) {
+            val sorted = variants
+                .filterNot { isAudioOnlyHlsVariant(it) }
+                .distinctBy { it.url }
+                .sortedWith(
+                    compareByDescending<HlsStreamVariant> { it.height ?: 0 }
+                        .thenByDescending { it.bandwidth }
+                )
+                .take(12)
+            sorted.forEachIndexed { index, variant ->
+                val mbps = variant.bandwidth.coerceAtLeast(0) / 1_000_000.0
+                val parts = ArrayList<String>()
+                if (variant.height != null && variant.height > 0) {
+                    parts += "${variant.height}p"
+                } else if (hasHlsVideoCodec(variant.codecs)) {
+                    parts += "Video"
+                } else {
+                    parts += "Stream"
+                }
+                if (mbps >= 0.1) {
+                    parts += String.format(Locale.US, "%.1f Mbps", mbps)
+                }
+                parts += if (live) "HLS live" else "HLS"
+                val codecList = variant.codecs.orEmpty().split(',').map { it.trim() }
+                options += FormatOption(
+                    formatId = "hls-${if (live) "live" else "vod"}-${index}-${variant.height ?: 0}-${variant.bandwidth}",
+                    label = parts.joinToString(" • "),
+                    ext = "mp4",
+                    height = variant.height,
+                    vcodec = codecList.firstOrNull {
+                        it.startsWith("avc1", true) || it.startsWith("hvc1", true) ||
+                            it.startsWith("hev1", true) || it.startsWith("vp09", true) ||
+                            it.startsWith("av01", true)
+                    },
+                    acodec = codecList.firstOrNull { it.startsWith("mp4a", true) },
+                    fileSizeBytes = null,
+                    isAudioOnly = false,
+                    isVideoOnly = false,
+                    sizeIsEstimate = true,
+                    mediaUrl = variant.url,
+                    mediaIsHls = true,
+                    mediaUserAgent = BROWSER_UA
+                )
+            }
+        } else {
+            // Single media playlist, or a master playlist with separate audio renditions.
+            // Let ffmpeg read the master URL so it can mux the matching audio group.
+            options += FormatOption(
+                formatId = "hls-${if (live) "live" else "vod"}:auto",
+                label = if (live) "Auto • Best available • HLS live" else "Auto • Best available • HLS",
+                ext = "mp4",
+                height = null,
+                vcodec = null,
+                acodec = null,
+                fileSizeBytes = null,
+                isAudioOnly = false,
+                isVideoOnly = false,
+                sizeIsEstimate = true,
+                mediaUrl = finalUrl,
+                mediaIsHls = true,
+                mediaUserAgent = BROWSER_UA
+            )
+        }
+        if (options.isEmpty()) return null
+
+        val host = runCatching { URL(finalUrl).host?.removePrefix("www.") }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        return meta(
+            url = url,
+            id = "hls-${Integer.toHexString(finalUrl.hashCode())}",
+            title = hlsTitle(finalUrl, host) + if (live) " (Live)" else "",
+            thumbnail = null,
+            uploader = host,
+            durationSeconds = durationSeconds,
+            formats = options,
+            isLive = live
+        )
+    }
+
+    private fun parseHlsStreamVariants(text: String, baseUrl: String): List<HlsStreamVariant> {
+        val variants = ArrayList<HlsStreamVariant>()
+        var pendingAttrs: String? = null
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                pendingAttrs = line.substringAfter(':')
+                continue
+            }
+            if (line.startsWith("#")) continue
+            val attrText = pendingAttrs ?: continue
+            pendingAttrs = null
+            val attrs = parseM3u8Attributes(attrText)
+            val bandwidth = attrs["AVERAGE-BANDWIDTH"]?.toLongOrNull()
+                ?: attrs["BANDWIDTH"]?.toLongOrNull()
+                ?: 0L
+            val height = attrs["RESOLUTION"]?.substringAfter('x', "")?.toIntOrNull()
+                ?.takeIf { it > 0 }
+            val variantUrl = runCatching { URL(URL(baseUrl), line).toString() }.getOrNull()
+                ?: continue
+            if (!variantUrl.startsWith("http://", ignoreCase = true) &&
+                !variantUrl.startsWith("https://", ignoreCase = true)
+            ) continue
+            variants += HlsStreamVariant(
+                url = variantUrl,
+                bandwidth = bandwidth.coerceAtLeast(0L),
+                height = height,
+                codecs = attrs["CODECS"]?.takeIf { it.isNotBlank() }
+            )
+        }
+        return variants
+    }
+
+    private fun hasHlsVideoCodec(codecs: String?): Boolean {
+        val lower = codecs?.lowercase(Locale.US) ?: return false
+        return listOf("avc1", "hvc1", "hev1", "vp09", "av01", "mp4v").any { lower.contains(it) }
+    }
+
+    private fun isAudioOnlyHlsVariant(variant: HlsStreamVariant): Boolean {
+        val codecs = variant.codecs?.trim().orEmpty()
+        if (codecs.isEmpty()) return false
+        return !hasHlsVideoCodec(codecs)
+    }
+
+    private fun hasExternalHlsAudio(text: String): Boolean {
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (!line.startsWith("#EXT-X-MEDIA:")) continue
+            val attrs = parseM3u8Attributes(line.substringAfter(':'))
+            if (attrs["TYPE"].equals("AUDIO", ignoreCase = true) &&
+                !attrs["URI"].isNullOrBlank()
+            ) return true
+        }
+        return false
+    }
+
+    private fun isLiveHlsPlaylist(text: String): Boolean {
+        val upper = text.uppercase(Locale.US)
+        if (upper.contains("#EXT-X-ENDLIST")) return false
+        if (upper.contains("#EXT-X-PLAYLIST-TYPE:VOD")) return false
+        if (upper.contains("#EXT-X-STREAM-INF")) return false
+        return upper.contains("#EXTINF") || upper.contains("#EXT-X-TARGETDURATION")
+    }
+
+    private fun hlsDurationSeconds(text: String): Long? {
+        if (text.isBlank()) return null
+        var total = 0.0
+        for (match in HLS_EXTINF_REGEX.findAll(text)) {
+            total += match.groupValues[1].toDoubleOrNull() ?: 0.0
+        }
+        return total.takeIf { it > 0.0 }?.let { (it + 0.5).toLong() }
+    }
+
+    private fun hlsTitle(url: String, host: String?): String {
+        val segments = runCatching { Uri.parse(url).pathSegments }.getOrNull().orEmpty()
+        val generic = setOf(
+            "master", "index", "playlist", "chunklist", "live", "manifest", "stream",
+            "video", "media", "main", "hls", "m3u8", "stable", "test", "k8s"
+        )
+        for (segment in segments.asReversed()) {
+            val cleaned = segment.trim().trim('.')
+                .removeSuffix(".m3u8").removeSuffix(".m3u")
+                .removeSuffix(".isml").removeSuffix(".ism")
+                .trim()
+            if (cleaned.isBlank()) continue
+            val lower = cleaned.lowercase(Locale.US)
+            if (lower in generic || lower.matches(Regex("\\d+")) ||
+                lower.startsWith("chunklist") || lower.startsWith("master")
+            ) continue
+            val decoded = runCatching {
+                java.net.URLDecoder.decode(cleaned.replace("+", "%2B"), "UTF-8")
+            }.getOrDefault(cleaned)
+            val pretty = decoded.replace('_', ' ').replace('-', ' ').trim()
+            if (pretty.isNotBlank()) return pretty.take(80)
+        }
+        return host?.ifBlank { "Live stream" } ?: "Live stream"
     }
 
     // ---- Instagram ----------------------------------------------------------
@@ -1217,14 +1459,16 @@ object FastLinkAnalyzer {
     // ---- HTTP + parsing helpers --------------------------------------------
 
     private fun meta(url: String, id: String?, title: String, thumbnail: String?, uploader: String?,
-                     durationSeconds: Long?, formats: List<FormatOption>): VideoMeta = VideoMeta(
+                     durationSeconds: Long?, formats: List<FormatOption>,
+                     isLive: Boolean = false): VideoMeta = VideoMeta(
         url = url,
         id = id,
-        title = title.trim().ifBlank { "Video" },
+        title = title.trim().ifBlank { if (isLive) "Live stream" else "Video" },
         thumbnail = thumbnail,
         uploader = uploader,
         durationSeconds = durationSeconds,
-        formats = formats
+        formats = formats,
+        isLive = isLive
     )
 
     private fun imageExtension(url: String): String {
@@ -1289,7 +1533,25 @@ object FastLinkAnalyzer {
         connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
         readTimeoutMs: Int = READ_TIMEOUT_MS,
         totalBudgetMs: Long = TOTAL_BUDGET_MS
-    ): String? {
+    ): String? = httpGetText(
+        urlStr = urlStr,
+        accept = accept,
+        maxBytes = maxBytes,
+        headers = headers,
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        totalBudgetMs = totalBudgetMs
+    )?.body
+
+    private fun httpGetText(
+        urlStr: String,
+        accept: String,
+        maxBytes: Int = MAX_HTML_BYTES,
+        headers: Map<String, String> = emptyMap(),
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        totalBudgetMs: Long = TOTAL_BUDGET_MS
+    ): HttpText? {
         val deadline = System.currentTimeMillis() + totalBudgetMs
         var current = urlStr
         var redirects = 0
@@ -1330,7 +1592,7 @@ object FastLinkAnalyzer {
                         if (n <= 0) break
                         out.write(buf, 0, minOf(n, maxBytes - out.size()))
                     }
-                    return out.toString("UTF-8")
+                    return HttpText(current, out.toString("UTF-8"))
                 }
             } catch (_: Throwable) {
                 return null
@@ -1365,6 +1627,7 @@ object FastLinkAnalyzer {
         .replace("&gt;", ">")
 
     private val M3U8_ATTR_REGEX = Regex("""([A-Z0-9-]+)=("[^"]*"|[^,]*)""")
+    private val HLS_EXTINF_REGEX = Regex("""#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)""")
     private const val XH_TABLE = "mK5kEwoGMevnTQcqLdYz-jt394J6xy_10hSIPAROBW8lCUrZiHVDp2gNufsbX7aF"
     private const val XH_KEY = 1237489019L
     private val XH_ORDER = intArrayOf(4, 5, 1, 0, 2, 3)

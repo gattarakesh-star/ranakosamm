@@ -16,8 +16,8 @@ android {
         applicationId = "com.tanakosam.downloader"
         minSdk = 26
         targetSdk = 33
-        versionCode = 42
-        versionName = "1.17.14"
+        versionCode = 43
+        versionName = "1.17.15"
 
         val localProps = Properties().apply {
             val localFile = rootProject.file("local.properties")

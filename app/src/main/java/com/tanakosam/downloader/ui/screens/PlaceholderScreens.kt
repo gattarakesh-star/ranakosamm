@@ -34,9 +34,20 @@ import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.data.drive.DriveUploadState
 import com.tanakosam.downloader.data.drive.UploadStatus
+import com.tanakosam.downloader.data.live.LiveRecording
+import com.tanakosam.downloader.data.live.LiveRecordingScheduler
+import com.tanakosam.downloader.data.live.LiveRecordingStatus
+import com.tanakosam.downloader.data.live.LiveRecordingStorage
+import com.tanakosam.downloader.data.live.LiveRecordingStore
+import com.tanakosam.downloader.data.live.service.LiveRecordingService
 import com.tanakosam.downloader.ui.common.DriveConnectDialog
 import com.tanakosam.downloader.ui.common.formatBytes
 import com.tanakosam.downloader.ui.common.outputFileSizeBytes
+import com.tanakosam.downloader.ui.live.LiveRecordingCard
+import com.tanakosam.downloader.ui.live.LiveReliabilityBanners
+import com.tanakosam.downloader.ui.live.ScheduleLiveRecordingDialog
+import com.tanakosam.downloader.ui.live.liveStatusSortOrder
+import kotlinx.coroutines.delay
 
 private data class PendingDriveUpload(
     val taskId: String,
@@ -52,13 +63,58 @@ fun DownloadsScreen(onBack: () -> Unit) {
     val cloudTasks by CloudManager.tasks.collectAsState()
     val uploads by DriveManager.uploads.collectAsState()
     val driveAuth by DriveManager.auth.collectAsState()
+    val liveRecordings by LiveRecordingStore.recordings.collectAsState()
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val tasks = remember(localTasks, cloudTasks) {
         (localTasks + cloudTasks).sortedByDescending { it.createdAt }
     }
+    val sortedRecordings = remember(liveRecordings) {
+        liveRecordings.sortedWith(
+            compareBy<LiveRecording> { liveStatusSortOrder(it.status) }
+                .thenBy { if (it.status == LiveRecordingStatus.SCHEDULED ||
+                    it.status == LiveRecordingStatus.RECORDING) it.startAt
+                else -it.updatedAt }
+        )
+    }
+    val hasLiveActive = liveRecordings.any {
+        it.status == LiveRecordingStatus.SCHEDULED ||
+            it.status == LiveRecordingStatus.RECORDING
+    }
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hasLiveActive) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            if (!hasLiveActive) break
+            delay(1000L)
+        }
+    }
 
     var pendingDriveUpload by remember { mutableStateOf<PendingDriveUpload?>(null) }
+    var editingLive by remember { mutableStateOf<LiveRecording?>(null) }
+    var cancelRecordingConfirm by remember { mutableStateOf<LiveRecording?>(null) }
+
+    fun cancelScheduledLive(rec: LiveRecording) {
+        LiveRecordingScheduler.cancel(context, rec.id)
+        val now = System.currentTimeMillis()
+        LiveRecordingStore.update(context, rec.id) {
+            it.copy(
+                status = LiveRecordingStatus.CANCELED,
+                error = "Canceled by user.",
+                updatedAt = now,
+                endedAt = now
+            )
+        }
+        LiveRecordingStorage.cleanupTemp(context, rec.id)
+    }
+
+    fun deleteLive(rec: LiveRecording) {
+        if (rec.status == LiveRecordingStatus.SCHEDULED) {
+            LiveRecordingScheduler.cancel(context, rec.id)
+            LiveRecordingStorage.cleanupTemp(context, rec.id)
+        }
+        LiveRecordingStore.remove(context, rec.id)
+    }
 
     // Once Google sign-in succeeds, automatically upload the task the user tapped.
     LaunchedEffect(driveAuth, pendingDriveUpload) {
@@ -123,7 +179,12 @@ fun DownloadsScreen(onBack: () -> Unit) {
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            "${tasks.size} download tasks",
+                            buildString {
+                                append("${tasks.size} download tasks")
+                                if (liveRecordings.isNotEmpty()) {
+                                    append(" • ${liveRecordings.size} live")
+                                }
+                            },
                             fontSize = 12.sp,
                             color = colors.onSurfaceVariant
                         )
@@ -144,7 +205,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
         }
     ) { padding ->
 
-        if (tasks.isEmpty()) {
+        if (tasks.isEmpty() && liveRecordings.isEmpty()) {
 
             Box(
                 modifier = Modifier
@@ -203,9 +264,68 @@ fun DownloadsScreen(onBack: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
 
+                if (sortedRecordings.isNotEmpty()) {
+                    if (hasLiveActive) {
+                        item(key = "live-banners") {
+                            LiveReliabilityBanners()
+                        }
+                    }
+                    item(key = "live-header") {
+                        Column {
+                            Text(
+                                "Scheduled live recordings",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "Runs in the background with the screen off. Keep internet on.",
+                                fontSize = 12.sp,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                    }
+                    items(
+                        items = sortedRecordings,
+                        key = { "live:${it.id}" }
+                    ) { rec ->
+                        LiveRecordingCard(
+                            recording = rec,
+                            nowMs = nowMs,
+                            uploadState = uploads[rec.id],
+                            onEdit = { editingLive = rec },
+                            onCancelSchedule = { cancelScheduledLive(rec) },
+                            onStopAndSave = {
+                                LiveRecordingService.requestStop(context, rec.id)
+                            },
+                            onCancelRecording = { cancelRecordingConfirm = rec },
+                            onDelete = { deleteLive(rec) },
+                            onUploadToDrive = { allowMetered ->
+                                rec.outputPath?.takeIf { it.isNotBlank() }?.let { path ->
+                                    requestDriveUpload(rec.id, path, allowMetered)
+                                }
+                            },
+                            onDismissMobilePrompt = {
+                                DriveManager.clearUploadPrompt(rec.id)
+                            }
+                        )
+                    }
+                }
+
+                if (tasks.isNotEmpty() && sortedRecordings.isNotEmpty()) {
+                    item(key = "downloads-header") {
+                        Text(
+                            "Downloads",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+
                 items(
                     items = tasks,
-                    key = { it.id }
+                    key = { "task:${it.id}" }
                 ) { task ->
 
                     val outputSize = remember(
@@ -280,6 +400,42 @@ fun DownloadsScreen(onBack: () -> Unit) {
 
     if (pendingDriveUpload != null) {
         DriveConnectDialog(onCancel = { pendingDriveUpload = null })
+    }
+
+    editingLive?.let { rec ->
+        ScheduleLiveRecordingDialog(
+            sourceUrl = rec.sourceUrl,
+            streamUrl = rec.streamUrl,
+            defaultTitle = rec.title,
+            formatLabel = rec.formatLabel,
+            userAgent = rec.userAgent,
+            initial = rec,
+            onDismiss = { editingLive = null },
+            onSaved = { editingLive = null }
+        )
+    }
+
+    cancelRecordingConfirm?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { cancelRecordingConfirm = null },
+            title = { Text("Cancel live recording?") },
+            text = {
+                Text("The recording in progress will stop and the partial clip will be discarded.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    cancelRecordingConfirm = null
+                    LiveRecordingService.requestCancel(context, rec.id)
+                }) {
+                    Text("Discard recording")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { cancelRecordingConfirm = null }) {
+                    Text("Keep recording")
+                }
+            }
+        )
     }
 
     completionPromptTask?.let { task ->

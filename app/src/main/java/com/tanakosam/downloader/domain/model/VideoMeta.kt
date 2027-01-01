@@ -18,7 +18,9 @@ data class VideoMeta(
     val formats: List<FormatOption>,
     /** True when this is a playlist link; formats then apply to every entry. */
     val isPlaylist: Boolean = false,
-    val playlistEntries: List<PlaylistEntry> = emptyList()
+    val playlistEntries: List<PlaylistEntry> = emptyList(),
+    /** True when the link is a live HLS (m3u8) stream that can be scheduled for recording. */
+    val isLive: Boolean = false
 )
 
 data class FormatOption(

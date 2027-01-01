@@ -168,7 +168,7 @@ class YtDlpEngineImpl(private val appContext: Context) : YtDlpEngine {
             // fails post-processing on plain images/videos with no extension. These links are
             // analyzed and downloaded natively with exact byte-based progress instead.
             var prefetchedPage: FastLinkAnalyzer.PageHtml? = null
-            if (DirectLinkSupport.shouldProbe(cleanUrl)) {
+            if (!FastLinkAnalyzer.looksLikeHlsUrl(cleanUrl) && DirectLinkSupport.shouldProbe(cleanUrl)) {
                 when (val probe = runCatching { DirectLinkSupport.probeOrFetchPage(cleanUrl) }.getOrNull()) {
                     is LinkProbeResult.Direct -> {
                         val direct = probe.info

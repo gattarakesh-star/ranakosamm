@@ -74,6 +74,7 @@ import com.tanakosam.downloader.data.download.DownloadManager
 import com.tanakosam.downloader.data.drive.DriveAuthState
 import com.tanakosam.downloader.data.drive.DriveManager
 import com.tanakosam.downloader.ui.common.DriveConnectDialog
+import com.tanakosam.downloader.ui.live.ScheduleLiveRecordingDialog
 import com.tanakosam.downloader.domain.model.FormatOption
 import com.tanakosam.downloader.domain.model.PlaylistEntry
 import com.tanakosam.downloader.ui.common.formatBytes
@@ -141,9 +142,18 @@ fun DetailsScreen(
     var pendingDriveUpload by remember { mutableStateOf<DriveUploadRequest?>(null) }
     var tooLargeRequest by remember { mutableStateOf<DriveUploadRequest?>(null) }
     var cloudNotConfigured by remember { mutableStateOf(false) }
+    var showScheduleLive by remember { mutableStateOf(false) }
 
     LaunchedEffect(url) {
         vm.load(url)
+    }
+
+    // Live HLS links don't need a category picker: preselect the best quality automatically.
+    LaunchedEffect(state.meta?.isLive, state.meta?.formats?.firstOrNull()?.formatId) {
+        val m = state.meta
+        if (m?.isLive == true && state.selectedFormatId == null && m.formats.isNotEmpty()) {
+            vm.selectFormat(m.formats.first().formatId)
+        }
     }
 
     fun enqueueRequest(req: DriveUploadRequest, uploadToDrive: Boolean) {
@@ -290,7 +300,11 @@ fun DetailsScreen(
             TopAppBar(
                 title = {
                     Text(
-                        if (state.meta?.isPlaylist == true) "Playlist details" else "Video details",
+                        when {
+                            state.meta?.isPlaylist == true -> "Playlist details"
+                            state.meta?.isLive == true -> "Live stream"
+                            else -> "Video details"
+                        },
                         fontWeight = FontWeight.Bold
                     )
                 },
@@ -310,7 +324,12 @@ fun DetailsScreen(
         bottomBar = {
             val meta = state.meta
             val selected = when {
-                meta == null || category == null -> null
+                meta == null -> null
+                meta.isLive -> {
+                    meta.formats.find { it.formatId == state.selectedFormatId }
+                        ?: meta.formats.firstOrNull()
+                }
+                category == null -> null
                 state.selectedFormatId == DownloadManager.THUMBNAIL_FORMAT_ID -> THUMBNAIL_OPTION
                 else -> meta.formats.find { it.formatId == state.selectedFormatId }
             }
@@ -332,6 +351,33 @@ fun DetailsScreen(
                     Column(
                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
                     ) {
+                        if (meta.isLive) {
+                            Text(
+                                "Records ${selected.label} from the start time onward • saved to Downloads/TanaKosam",
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                                color = colors.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = { showScheduleLive = true },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Schedule,
+                                    contentDescription = null
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    "Schedule live recording",
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        } else {
                         Button(
                             onClick = {
                                 if (meta.isPlaylist) {
@@ -431,6 +477,7 @@ fun DetailsScreen(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
                         }
                     }
                 }
@@ -570,6 +617,14 @@ fun DetailsScreen(
                                     fontWeight = FontWeight.SemiBold,
                                     color = colors.primary
                                 )
+                            } else if (meta.isLive) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "LIVE • HLS stream • schedule a recording",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary
+                                )
                             }
 
                             val uploader = meta.uploader?.takeIf { it.isNotBlank() }
@@ -634,7 +689,7 @@ fun DetailsScreen(
                     item {
                         Column {
                             Text(
-                                "Choose what to download",
+                                if (meta.isLive) "Choose live quality" else "Choose what to download",
                                 fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -643,6 +698,8 @@ fun DetailsScreen(
 
                             Text(
                                 when {
+                                    meta.isLive ->
+                                        "This link is a live HLS stream. Pick a quality, then schedule the exact start time and recording length."
                                     imageOnlyPost ->
                                         "Pick the Images category to download the photo(s) from this post."
                                     meta.isPlaylist ->
@@ -656,7 +713,7 @@ fun DetailsScreen(
 
                             Spacer(Modifier.height(12.dp))
 
-                            ExposedDropdownMenuBox(
+                            if (!meta.isLive) ExposedDropdownMenuBox(
                                 expanded = categoryExpanded,
                                 onExpandedChange = { categoryExpanded = !categoryExpanded }
                             ) {
@@ -823,7 +880,9 @@ fun DetailsScreen(
                         }
                     }
 
-                    val visibleFormats = when (category) {
+                    val visibleFormats = if (meta.isLive) {
+                        meta.formats.filter { !it.isAudioOnly && !it.isImage }
+                    } else when (category) {
                         FormatCategory.VIDEO_AUDIO -> meta.formats.filter { !it.isAudioOnly && !it.isImage }
                         FormatCategory.AUDIO_ONLY -> meta.formats.filter { it.isAudioOnly }
                         FormatCategory.IMAGES -> meta.formats.filter { it.isImage }
@@ -831,7 +890,7 @@ fun DetailsScreen(
                         null -> emptyList()
                     }
 
-                    if (category != null && visibleFormats.isEmpty() && category != FormatCategory.THUMBNAIL) {
+                    if (!meta.isLive && category != null && visibleFormats.isEmpty() && category != FormatCategory.THUMBNAIL) {
                         item {
                             Text(
                                 when (category) {
@@ -851,6 +910,8 @@ fun DetailsScreen(
 
                         val bytes = format.fileSizeBytes
                         val sizeText = when {
+                            meta.isLive ->
+                                "Live stream • recorded from the start time onward • saved to Downloads/TanaKosam"
                             meta.isPlaylist -> if (format.isAudioOnly) {
                                 "Audio for every video • saved to Music/TanaKosam"
                             } else {
@@ -955,14 +1016,20 @@ fun DetailsScreen(
                                 Spacer(Modifier.width(10.dp))
 
                                 Text(
-                                    if (meta.isPlaylist) {
-                                        "Every video in this playlist becomes its own download in the Downloads tab, " +
-                                            "so you can track progress, cancel, retry, or upload each one to Google Drive. " +
-                                            "Videos are saved to Movies/TanaKosam, audio to Music/TanaKosam."
-                                    } else {
-                                        "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
-                                            "4K videos also offer MP3 and Opus audio muxed with the video. " +
-                                            "Thumbnails and Instagram image posts are saved as photos in Pictures/TanaKosam."
+                                    when {
+                                        meta.isLive ->
+                                            "Live recordings start at your scheduled time and stop at the exact length or end time you choose. " +
+                                                "The screen can stay off and the phone locked as long as internet is on; Tana Kosam keeps a notification " +
+                                                "while recording. Only the live stream from the start time onward is captured. DRM-protected streams " +
+                                                "cannot be recorded. Finished clips are saved to Downloads/TanaKosam."
+                                        meta.isPlaylist ->
+                                            "Every video in this playlist becomes its own download in the Downloads tab, " +
+                                                "so you can track progress, cancel, retry, or upload each one to Google Drive. " +
+                                                "Videos are saved to Movies/TanaKosam, audio to Music/TanaKosam."
+                                        else ->
+                                            "Videos are saved as a single MP4 or WebM. Audio-only options: MP3, M4A and Opus. " +
+                                                "4K videos also offer MP3 and Opus audio muxed with the video. " +
+                                                "Thumbnails and Instagram image posts are saved as photos in Pictures/TanaKosam."
                                     },
                                     fontSize = 12.sp,
                                     color = colors.onSurfaceVariant,
@@ -1039,6 +1106,26 @@ fun DetailsScreen(
                     }
                 }
             }
+        }
+    }
+
+    val liveMeta = state.meta?.takeIf { it.isLive }
+    if (showScheduleLive && liveMeta != null) {
+        val liveFormat = liveMeta.formats.firstOrNull { it.formatId == state.selectedFormatId }
+            ?: liveMeta.formats.firstOrNull()
+        if (liveFormat != null) {
+            ScheduleLiveRecordingDialog(
+                sourceUrl = liveMeta.url,
+                streamUrl = liveFormat.mediaUrl ?: liveMeta.url,
+                defaultTitle = liveMeta.title.removeSuffix(" (Live)"),
+                formatLabel = liveFormat.label,
+                userAgent = liveFormat.mediaUserAgent,
+                onDismiss = { showScheduleLive = false },
+                onSaved = {
+                    showScheduleLive = false
+                    onOpenDownloads()
+                }
+            )
         }
     }
 
