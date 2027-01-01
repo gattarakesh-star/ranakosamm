@@ -73,9 +73,11 @@ fun ScheduleLiveRecordingDialog(
     formatLabel: String,
     userAgent: String?,
     initial: LiveRecording? = null,
+    allowImmediate: Boolean = false,
     onDismiss: () -> Unit,
     onSaved: () -> Unit
 ) {
+    val immediateAllowed = allowImmediate && initial == null
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val permissions = rememberLiveRecordingPermissions()
@@ -85,6 +87,9 @@ fun ScheduleLiveRecordingDialog(
     }
     var startAt by remember(initial?.id) {
         mutableStateOf(initial?.startAt ?: defaultStartAt())
+    }
+    var startNow by remember(initial?.id) {
+        mutableStateOf(initial == null && allowImmediate)
     }
     var mode by remember(initial?.id) { mutableStateOf(LengthMode.DURATION) }
     val initialDuration = initial?.durationSeconds ?: 30L * 60L
@@ -154,6 +159,7 @@ fun ScheduleLiveRecordingDialog(
         (endAt - startAt) / 1000L
     }
     val startError = when {
+        startNow -> null
         startAt <= now + 1000L -> "Pick a start time in the future."
         else -> null
     }
@@ -172,11 +178,11 @@ fun ScheduleLiveRecordingDialog(
     fun save() {
         attempted = true
         if (!canSave) return
-        if (startAt <= System.currentTimeMillis() + 1000L) return
+        if (!startNow && startAt <= System.currentTimeMillis() + 1000L) return
         val cleanTitle = title.trim().take(100)
         val cleanLabel = formatLabel.trim().ifBlank { "HLS live" }
-        val start = startAt
-        val duration = durationSeconds
+        val start = if (startNow) System.currentTimeMillis() else startAt
+        val duration = if (startNow && mode == LengthMode.END_TIME) 30L * 60L else durationSeconds
         val end = start + duration * 1000L
         val updatedAt = System.currentTimeMillis()
         val existing = initial
@@ -219,7 +225,11 @@ fun ScheduleLiveRecordingDialog(
                 updatedAt = updatedAt
             )
             LiveRecordingStore.add(context, recording)
-            LiveRecordingScheduler.schedule(context, recording)
+            if (startNow) {
+                LiveRecordingScheduler.triggerNow(context, recording.id)
+            } else {
+                LiveRecordingScheduler.schedule(context, recording)
+            }
         }
         onSaved()
     }
@@ -248,18 +258,44 @@ fun ScheduleLiveRecordingDialog(
                         .padding(20.dp)
                 ) {
                     Text(
-                        if (initial != null) "Edit live recording" else "Schedule live recording",
+                        if (initial != null) "Edit live recording"
+                        else if (startNow) "Record live channel"
+                        else "Schedule live recording",
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Tana Kosam will wake up at the exact start time, record in the background " +
-                            "(screen off is fine) and save the clip to Downloads/TanaKosam.",
+                        if (startNow) {
+                            "Tana Kosam will start recording this channel now in the background " +
+                                "(screen off is fine) and save the clip to Downloads/TanaKosam."
+                        } else {
+                            "Tana Kosam will wake up at the exact start time, record in the background " +
+                                "(screen off is fine) and save the clip to Downloads/TanaKosam."
+                        },
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                         color = colors.onSurfaceVariant
                     )
+
+                    if (immediateAllowed) {
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = startNow,
+                                onClick = {
+                                    startNow = true
+                                    mode = LengthMode.DURATION
+                                },
+                                label = { Text("Record now") }
+                            )
+                            FilterChip(
+                                selected = !startNow,
+                                onClick = { startNow = false },
+                                label = { Text("Schedule") }
+                            )
+                        }
+                    }
 
                     Spacer(Modifier.height(16.dp))
 
@@ -278,6 +314,7 @@ fun ScheduleLiveRecordingDialog(
 
                     Spacer(Modifier.height(14.dp))
 
+                    if (!startNow) {
                     Text(
                         "Start time",
                         fontSize = 13.sp,
@@ -352,11 +389,12 @@ fun ScheduleLiveRecordingDialog(
                             color = colors.error
                         )
                     }
+                    }
 
                     Spacer(Modifier.height(14.dp))
 
                     Text(
-                        "Stop recording",
+                        if (startNow) "Recording length" else "Stop recording",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -367,17 +405,19 @@ fun ScheduleLiveRecordingDialog(
                             onClick = { mode = LengthMode.DURATION },
                             label = { Text("After a duration") }
                         )
-                        FilterChip(
-                            selected = mode == LengthMode.END_TIME,
-                            onClick = {
-                                mode = LengthMode.END_TIME
-                                val currentDuration = durationSeconds.coerceAtLeast(60L)
-                                if (endAt <= startAt) {
-                                    endAt = startAt + currentDuration * 1000L
-                                }
-                            },
-                            label = { Text("At an end time") }
-                        )
+                        if (!startNow) {
+                            FilterChip(
+                                selected = mode == LengthMode.END_TIME,
+                                onClick = {
+                                    mode = LengthMode.END_TIME
+                                    val currentDuration = durationSeconds.coerceAtLeast(60L)
+                                    if (endAt <= startAt) {
+                                        endAt = startAt + currentDuration * 1000L
+                                    }
+                                },
+                                label = { Text("At an end time") }
+                            )
+                        }
                     }
 
                     if (mode == LengthMode.DURATION) {
@@ -508,7 +548,7 @@ fun ScheduleLiveRecordingDialog(
 
                     Spacer(Modifier.height(12.dp))
 
-                    if (!permissions.state.exactAlarm) {
+                    if (!startNow && !permissions.state.exactAlarm) {
                         ReliabilityWarningCard(
                             text = "Exact alarms are off. Android may start the recording late while the phone is idle. Allow \"Alarms & reminders\" for on-time starts.",
                             actionLabel = "Allow exact alarms",
@@ -567,8 +607,10 @@ fun ScheduleLiveRecordingDialog(
                             shape = RoundedCornerShape(14.dp)
                         ) {
                             Text(
-                                if (initial != null) "Save changes" else
-                                    if (!permissions.state.exactAlarm) "Schedule anyway" else "Schedule recording",
+                                if (initial != null) "Save changes"
+                                else if (startNow) "Start recording"
+                                else if (!permissions.state.exactAlarm) "Schedule anyway"
+                                else "Schedule recording",
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center
                             )
